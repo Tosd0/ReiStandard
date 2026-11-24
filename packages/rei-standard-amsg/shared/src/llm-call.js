@@ -14,8 +14,8 @@
  *   - `forwardTools` — server 转发 payload.tools / payload.toolChoice
  *                      （v2.6.0 起）；instant 传 `false` 维持既有
  *                      「忽略 tools」行为。
- *   - `timeoutMs`    — server 的 agentic 循环传剩余墙钟预算；instant 传
- *                      300000 维持现状。默认 300000。
+ *   - `timeoutMs`    — server 的 agentic 循环传剩余墙钟预算；不传取
+ *                      `DEFAULT_LLM_TIMEOUT_MS`（600000）。
  *
  * messages 模式探测统一为 `Array.isArray(payload.messages) &&
  * payload.messages.length > 0`（server 语义）：`messages: []` 回退
@@ -23,6 +23,11 @@
  */
 
 import { concatBytes, utf8Decode } from './webcrypto-utils.js';
+
+// 单次 LLM 请求的默认上限。请求是非流式的，要等完整响应回来；推理模型思考久一点、
+// 或上游排队时，5 分钟不够用。server 的一次性任务租约按它加余量算（见 amsg-server
+// 的 lib/run-tick.js），改这里时租约跟着变。
+export const DEFAULT_LLM_TIMEOUT_MS = 600_000;
 
 // 上游错误说明能留多长。provider 的报错偶尔会把请求内容整段回显（内容审核类
 // 的报错尤其爱这么干），而这段文本最终会落进 server 的 last_error 明文列、也
@@ -64,7 +69,7 @@ const UPSTREAM_ERROR_BODY_MAX_BYTES = 16 * 1024;
  *   `{ requireContent: false }`. It only decides whether an empty
  *   `content` counts as a failure; a 2xx body that is not a chat
  *   completion at all throws either way (see @throws).
- *   timeoutMs defaults to 300000 (the legacy per-call ceiling).
+ *   timeoutMs defaults to DEFAULT_LLM_TIMEOUT_MS (600000).
  *   fetch defaults to `globalThis.fetch` (resolved at call time so test
  *   stubs on the global still take effect).
  *   stream / forwardTools are forwarded to {@link buildLlmRequestBody}.
@@ -87,7 +92,7 @@ export async function callLlm(payload, options = {}) {
   const requireContent = options.requireContent !== false;
   const timeoutMs = typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
     ? options.timeoutMs
-    : 300000;
+    : DEFAULT_LLM_TIMEOUT_MS;
   const fetchImpl = options.fetch || globalThis.fetch;
   const normalizedApiUrl = normalizeAiApiUrl(payload.apiUrl);
   const requestBody = buildLlmRequestBody(payload, options);

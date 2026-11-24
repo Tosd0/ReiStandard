@@ -399,7 +399,8 @@ is used. Anything else throws `TypeError`.
 
 | Export | What it is |
 |---|---|
-| `callLlm(...)` | Call an OpenAI-compatible chat-completions endpoint with timeout / abort handling (default 300 000 ms, injectable `fetch`). |
+| `callLlm(...)` | Call an OpenAI-compatible chat-completions endpoint with timeout / abort handling (default `DEFAULT_LLM_TIMEOUT_MS`, injectable `fetch`). |
+| `DEFAULT_LLM_TIMEOUT_MS` | Default per-call timeout for `callLlm`: 600 000 ms. |
 | `buildLlmRequestBody(...)` | Build the request body for prompt mode or `messages` mode (with optional `llmExtraBody`). |
 | `normalizeAiApiUrl(apiUrl)` | Normalize a base URL to its chat-completions endpoint without doubling `/v1`; unrecognized paths pass through unchanged. |
 | `validateLlmMessagesShape(...)` | Validate a `messages` array, including assistant `tool_calls` and `role: 'tool'` entries. Accepted roles: `system` / `developer` / `user` / `assistant` / `tool`. Returns `null` when valid, otherwise `{ code, index?, toolCallIndex? }` (it does not throw). |

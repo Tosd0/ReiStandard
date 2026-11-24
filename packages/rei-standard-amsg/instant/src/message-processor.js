@@ -183,8 +183,8 @@ export { normalizeAiApiUrl } from '@rei-standard/amsg-shared';
  * 「构造请求体 + fetch + 超时 + 解析响应 + trim」核心在
  * `@rei-standard/amsg-shared` 的 `callLlm`（与 amsg-server 共用），
  * instant 侧差异走 options：`stream: false`（一次性、非流式契约）、
- * `forwardTools: false`（instant 不转发 payload.tools）、超时维持
- * 300000ms 现状。
+ * `forwardTools: false`（instant 不转发 payload.tools）、超时用 shared
+ * 的默认值 `DEFAULT_LLM_TIMEOUT_MS`。
  *
  * @param {Object} payload
  * @param {Function} fetchImpl
@@ -197,7 +197,6 @@ async function callLlmRaw(payload, fetchImpl, requireContent) {
     requireContent,
     stream: false,
     forwardTools: false,
-    timeoutMs: 300000,
   });
 }
 

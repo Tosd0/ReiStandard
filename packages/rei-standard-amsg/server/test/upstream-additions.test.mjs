@@ -11,6 +11,7 @@
 
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import { DEFAULT_LLM_TIMEOUT_MS } from '@rei-standard/amsg-shared';
 import { runScheduledTick, runTask } from '../src/server/lib/run-tick.js';
 import { NonRetryableError } from '../src/server/lib/errors.js';
 import { createD1Adapter } from '../src/server/adapters/d1.js';
@@ -304,7 +305,9 @@ describe('lease heartbeat / runTask', () => {
     };
     await runScheduledTick({ db: adapter, masterKey: MASTER_KEY, vapid: VAPID, webpush, leaseHeartbeatMs: 0 });
     const ttl = leaseDuringDelivery - Date.now();
-    assert.ok(ttl > 5 * 60 * 1000, `关掉心跳应是长租约，实际 ${ttl}ms`);
+    // 长租约要比单次 LLM 调用上限长：调用还没超时、租约先到期的话，下一跳会把
+    // 正在跑的任务捞回去再发一遍。
+    assert.ok(ttl > DEFAULT_LLM_TIMEOUT_MS, `长租约应长于单次 LLM 调用上限 ${DEFAULT_LLM_TIMEOUT_MS}ms，实际 ${ttl}ms`);
   });
 
   test('renewTaskLease：持有租约时续得动，放掉之后续不动', async () => {

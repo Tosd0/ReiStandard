@@ -130,6 +130,7 @@ import { createAttachmentStore } from './attachments.js';
 import {
   assertValidDecision,
   buildSessionContext,
+  DEFAULT_LLM_TIMEOUT_MS,
   extractAssistantMessage,
   extractToolCallsFromDecision,
 } from '@rei-standard/amsg-shared';
@@ -1073,9 +1074,9 @@ async function runFireChain({
     });
 
     // Shrink each round's fetch timeout to the remaining wall-time budget
-    // (capped at the legacy 300s single-call ceiling) — a hung LLM request
-    // must not outlive totalTimeoutMs waiting for its own 300s abort.
-    const roundTimeoutMs = Math.max(1, Math.min(300_000, deadline - nowFn()));
+    // (capped at the shared single-call ceiling) — a hung LLM request must
+    // not outlive totalTimeoutMs waiting for its own per-call abort.
+    const roundTimeoutMs = Math.max(1, Math.min(DEFAULT_LLM_TIMEOUT_MS, deadline - nowFn()));
     // 发请求之前就记一次：这一轮失败了（上游拒了、超时）请求也已经发出去了，
     // 宿主记账要算上它。
     progress.llmCalls++;

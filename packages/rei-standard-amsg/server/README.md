@@ -948,7 +948,7 @@ await client.scheduleMessage({
 租约有两种走法，看适配器有没有 `renewTaskLease`：
 
 - **心跳续租**（内置 D1 / pg / neon 都是这条）：占位时只写一段短租约，投递期间每 `leaseHeartbeatMs`（默认 30000）续一次，每次续到「现在 + max(90 秒, 3 × heartbeatMs)」。跳崩了之后最多等这么久就会被接手，不用按最慢的一次投递估租期。`leaseHeartbeatMs` 设 0 关掉心跳，退回下面那条。
-- **一次性长租约**（适配器没实现 `renewTaskLease`，或心跳关了）：租期默认 10 分钟；配了 `totalTimeoutMs` 的话按它 + 2 分钟往上抬。想自己定就在 `runScheduledTick` 的 ctx（或单用户 Worker 的 config）里传 `claimLeaseMs`。`onBeforeFire` 里按次放宽的预算占位时看不到，那种情况也要显式设 `claimLeaseMs`。
+- **一次性长租约**（适配器没实现 `renewTaskLease`，或心跳关了）：租期默认 12 分钟（单次 LLM 调用上限 10 分钟 + 2 分钟余量）；配了 `totalTimeoutMs` 的话按它 + 2 分钟往上抬。想自己定就在 `runScheduledTick` 的 ctx（或单用户 Worker 的 config）里传 `claimLeaseMs`。`onBeforeFire` 里按次放宽的预算占位时看不到，那种情况也要显式设 `claimLeaseMs`。
 
 `createReiServer` 内置的 `/send-notifications` 处理器不透传这几个值，要调就自己调 `runScheduledTick`。
 

@@ -391,7 +391,7 @@ export function validateContinuePayload(payload, opts) {
  *
  * endpoint 是服务端随后要 POST 的 URL，所以只收公网 https：带凭据、localhost、
  * IP 字面量一律拒掉，免得被当成内网探针。keys 两项在推送加密时才会用到，缺了
- * 的话整轮 LLM 跑完（计费、最长 300s）才在推送这一步 502——放在这里提前拒。
+ * 的话整轮 LLM 跑完（计费、最长 600s）才在推送这一步 502——放在这里提前拒。
  *
  * @param {unknown} subscription
  * @returns {{ valid: false, errorCode: string, errorMessage: string, details: Object } | null}

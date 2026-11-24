@@ -258,7 +258,7 @@ Content-Type: application/json
 | `keys.p256dh` | 非空 string |
 | `keys.auth` | 非空 string |
 
-`endpoint` 是 handler 随后要主动 POST 的地址，所以只收 https，回环地址和 IP 字面量在这里就拦下。`keys` 两项要到推送加密那一步才用到，提前校验是为了不让整轮 LLM 跑完（计费、最长 300 s）才在推送这一步失败。
+`endpoint` 是 handler 随后要主动 POST 的地址，所以只收 https，回环地址和 IP 字面量在这里就拦下。`keys` 两项要到推送加密那一步才用到，提前校验是为了不让整轮 LLM 跑完（计费、最长 600 s）才在推送这一步失败。
 
 `firstSendTime` 以及非 `'none'` 的 `recurrenceType` 在 `amsg-instant` 上是**非法字段**，会直接返回 `400 INVALID_PAYLOAD_FORMAT`。
 

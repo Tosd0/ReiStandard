@@ -396,7 +396,7 @@ export default createSingleUserCloudflareWorker((env) => ({
 
 cron 一分钟一跳，跳与跳之间互不相让；带工具的任务跑过一分钟是常态。所以 `scheduled()` 每条任务开跑前会先占位：在这一行的 `lease_until` 上写下「归我管到现在 + 租期为止」，本次投递期间下一跳领不走它，抢不到的那一跳直接跳过这条。
 
-D1 适配器支持续租，所以默认是心跳租约：占位时只写一段短租约，投递期间每 `leaseHeartbeatMs`（默认 30000）续一次，每次续到「现在 + max(90 秒, 3 × heartbeatMs)」。Worker 中途被回收，最多等这么久就会被接手。config 里 `leaseHeartbeatMs: 0` 关掉心跳，退回一次性长租约：租期默认 10 分钟，配了 `totalTimeoutMs` 就按它 + 2 分钟往上抬，想自己定就在 config 里加 `claimLeaseMs: 900_000`。`onBeforeFire` 里按次放宽的 `totalTimeoutMs` 占位时看不到，那种情况请显式设 `claimLeaseMs`。
+D1 适配器支持续租，所以默认是心跳租约：占位时只写一段短租约，投递期间每 `leaseHeartbeatMs`（默认 30000）续一次，每次续到「现在 + max(90 秒, 3 × heartbeatMs)」。Worker 中途被回收，最多等这么久就会被接手。config 里 `leaseHeartbeatMs: 0` 关掉心跳，退回一次性长租约：租期默认 12 分钟，配了 `totalTimeoutMs` 就按它 + 2 分钟往上抬，想自己定就在 config 里加 `claimLeaseMs: 900_000`。`onBeforeFire` 里按次放宽的 `totalTimeoutMs` 占位时看不到，那种情况请显式设 `claimLeaseMs`。
 
 占位时还会往 `lease_token` 列写一个随机 token，续租和收尾写库都带着它比对；租约过期后被别的 tick 接手的任务，原来那一跳的收尾写库会扑空，记在 `scheduled()` 返回值的 `details.leaseLostTasks` 里，不会盖掉接手者的进度。
 
