@@ -27,7 +27,7 @@
 npm install @rei-standard/amsg-shared @rei-standard/amsg-instant @rei-standard/amsg-server @rei-standard/amsg-sw @rei-standard/amsg-client @rei-standard/blob-store
 ```
 
-预发布版会发到 `next` dist-tag，流程见 [`RELEASING.md`](./RELEASING.md)。从 `@rei-standard/amsg-server` 2.x 升级到 3.0.0 请先阅读 [server README 的「从 2.x 升级」](./packages/rei-standard-amsg/server/README.md#从-2x-升级)。
+预发布版会发到 `next` dist-tag，流程见 [`RELEASING.md`](./RELEASING.md)。从 `@rei-standard/amsg-server` 3.x 升级到 4.0.0 请先阅读 [server README 的「从 3.x 升级到 4.0」](./packages/rei-standard-amsg/server/README.md#从-3x-升级到-40)，从 2.x 升级见同一份 README 的[「从 2.x 升级」](./packages/rei-standard-amsg/server/README.md#从-2x-升级)。
 
 ## 推送 schema
 

@@ -365,7 +365,7 @@ describe('agentic fire loop', () => {
   });
 
   // A hung LLM request must not outlive totalTimeoutMs waiting for its own
-  // legacy 300s abort: each round's fetch timeout shrinks to the remaining
+  // per-call abort: each round's fetch timeout shrinks to the remaining
   // wall-time budget.
   test('LLM per-round fetch timeout shrinks to the remaining totalTimeoutMs budget', async () => {
     let fakeNow = 0;
@@ -392,7 +392,7 @@ describe('agentic fire loop', () => {
     }
   });
 
-  test('callLlm: default per-call timeout stays 300s; custom timeoutMs is honored', async () => {
+  test('callLlm: default per-call timeout is 600s; custom timeoutMs is honored', async () => {
     const captured = [];
     const origTimeout = AbortSignal.timeout;
     AbortSignal.timeout = (ms) => { captured.push(ms); return origTimeout.call(AbortSignal, 300000); };
@@ -401,7 +401,7 @@ describe('agentic fire loop', () => {
       const payload = { apiUrl: 'https://api.example.com/v1/chat/completions', apiKey: 'k', primaryModel: 'm', completePrompt: 'p' };
       await callLlm(payload);
       await callLlm(payload, { timeoutMs: 1234 });
-      assert.deepEqual(captured, [300_000, 1234]);
+      assert.deepEqual(captured, [600_000, 1234]);
     } finally {
       AbortSignal.timeout = origTimeout;
       llm.restore();

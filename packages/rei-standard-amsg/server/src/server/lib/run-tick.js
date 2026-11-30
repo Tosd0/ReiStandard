@@ -28,7 +28,7 @@
  * 租约在 ~90 秒内到期，下一跳 cron 就能接手——不用再为最慢的投递把租期焊死
  * 成十几分钟。适配器没实现 renewTaskLease（自定义适配器）、或宿主把
  * ctx.leaseHeartbeatMs 设成 0 时，退回一次性长租约的老行为
- * （claimLeaseMs，默认 10 分钟）。
+ * （claimLeaseMs，默认 12 分钟）。
  *
  * 心跳还兼着取消的耳朵：续租是条件写（只更新仍持有租约的 pending 行），没匹配
  * 到行就说明这条任务在投递期间被删了——`DELETE /message` 取消、或
@@ -74,6 +74,7 @@ import {
   TASK_CANCELLED_CODE,
 } from './errors.js';
 import { deriveUserEncryptionKey, decryptFromStorage, encryptForStorage } from './encryption.js';
+import { DEFAULT_LLM_TIMEOUT_MS } from '@rei-standard/amsg-shared';
 import { processSingleMessage } from './message-processor.js';
 import { buildHookTask, occurrenceSuffix } from './agentic-fire.js';
 import { createStateAccessors } from './state-accessors.js';
@@ -83,15 +84,17 @@ import { createResultEmitter } from './result-emitter.js';
 import { discardUndeliveredPushesForTask } from './outbox-store.js';
 import { nextFutureOccurrence, planNextOccurrence } from './recurrence.js';
 
-// 占位租期（一次性长租约的老行为）：要盖住最慢的一次投递。老链路单次 LLM
-// 调用上限 300s，agentic 链路整链默认 240s，再留出推送节奏的余量。只在心跳
-// 续租不可用（适配器没实现 renewTaskLease，或 ctx.leaseHeartbeatMs = 0）时
-// 生效——心跳可用时租约是滚动的短租约，见 DEFAULT_LEASE_HEARTBEAT_MS。
-export const DEFAULT_CLAIM_LEASE_MS = 10 * 60 * 1000;
-// 宿主把 totalTimeoutMs 调大时租期跟着抬，别让下一跳在投递还没跑完时就把行
-// 捞回去。（onBeforeFire 里按次放宽的预算这里看不到，那种情况请显式设
-// ctx.claimLeaseMs。）
+// 租期在最慢的那段工作之上多留的余量，盖住推送节奏和落库。
 const CLAIM_LEASE_MARGIN_MS = 2 * 60 * 1000;
+// 占位租期（一次性长租约的老行为）：要盖住最慢的一次投递。老链路是一次 LLM
+// 调用（上限 DEFAULT_LLM_TIMEOUT_MS）加推送，agentic 链路整链默认 240s，所以按
+// 单次调用上限加余量算，调用上限改了租期跟着变。租期短于一次投递的话，下一跳会
+// 把还在跑的任务捞回去再发一遍。只在心跳续租不可用（适配器没实现
+// renewTaskLease，或 ctx.leaseHeartbeatMs = 0）时生效——心跳可用时租约是滚动的
+// 短租约，见 DEFAULT_LEASE_HEARTBEAT_MS。
+// 宿主把 totalTimeoutMs 调大时租期也跟着抬（见 resolveClaimLeaseMs）。
+// onBeforeFire 里按次放宽的预算这里看不到，那种情况请显式设 ctx.claimLeaseMs。
+export const DEFAULT_CLAIM_LEASE_MS = DEFAULT_LLM_TIMEOUT_MS + CLAIM_LEASE_MARGIN_MS;
 
 // 心跳续租：投递期间每隔这么久把租约推到 now + DEFAULT_HEARTBEAT_LEASE_TTL_MS。
 // isolate 被平台回收（fetch 的 waitUntil 预算耗尽之类）后没人再续，租约在

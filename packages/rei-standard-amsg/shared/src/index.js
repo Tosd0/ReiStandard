@@ -880,6 +880,7 @@ export { LLM_MESSAGES_ERROR, validateLlmMessagesShape } from './llm-messages.js'
 // 适配器（跨域 502 响应体）都调它，各自只负责后面的截断长度。
 export {
   callLlm,
+  DEFAULT_LLM_TIMEOUT_MS,
   buildLlmRequestBody,
   normalizeAiApiUrl,
   redactCredentials,
