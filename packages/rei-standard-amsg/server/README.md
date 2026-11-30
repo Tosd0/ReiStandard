@@ -91,7 +91,11 @@ const rei = await createReiServer({
 // DELETE /api/v1/llm-credentials    -> rei.handlers.llmCredentials.DELETE
 ```
 
-## 升级到 3.2 先补列
+## 从 3.x 升级到 4.0
+
+从 3.1.0 升到 4.0.0 有两件事必须处理：给 `scheduled_messages` 补 `lease_token` 列，以及适配 instant 的新响应。其余变化见 [CHANGELOG.md](./CHANGELOG.md) 的 `4.0.0` 条目。
+
+### 先补 `lease_token` 列
 
 `scheduled_messages` 多了一列 `lease_token`，占位 SQL 一律写这列。老库没补列的话每条到期任务都会占位失败、一条不发：tick 汇总里每条都进 `details.failedTasks`、`status: 'claim_failed'`，而前端界面一切正常。
 
@@ -103,8 +107,15 @@ const rei = await createReiServer({
 
 `getSchemaVersion` 在缺列时返回 `ok: false`、`missing` 里有 `column:scheduled_messages.lease_token`，可以用来自检；`SCHEMA_VERSION` 是 `3.2.0-lease-token`。
 
-同一版还有几条升级时要留意的：
+### instant 落库即回 `202`
 
+`messageType: 'instant'` 的 `POST /schedule-message` 落库后立刻回 `202`，生成和推送在后台跑，响应里没有 `messagesSent`、`sentAt`、`reasoningError` 这些字段，投递失败也不会回 `500 MESSAGE_SEND_FAILED`。依赖这些的调用方改成看 `202` 和 `dispatch`，结果从推送和 `GET /outbox?since=` 拿，失败用 `GET /message?id=` 查，详见[关于 `messageType: 'instant'`](#关于-messagetype-instant)。
+
+单用户 Worker 想让 instant 落库后马上开跑，要加 Durable Object 起跳器（见[起跳器](#起跳器单用户-cloudflare-worker)）；不加也能用，只是要等下一跳 cron。其他运行时用 `dispatchInstant` 接自己的后台执行者。
+
+### 其他要留意的
+
+- **Node 版本要求 ≥ 20.3.0**：`engines.node` 定为 `>=20.3.0`。
 - **推送订阅的 `endpoint` 收紧**：新登记时 `http`、`localhost` / `*.localhost`、IP 字面量一律 `400 INVALID_PUSH_SUBSCRIPTION`。已登记的用户级订阅不重新校验、照常投递。升级前排的任务 payload 里冻结的老订阅走兜底读取时按同一规则判，不合格视为没有，这时用户级存储里也没有的话任务以 `PUSH_SUBSCRIPTION_MISSING` 失败。本地开发用 `http` 推送 mock 的环境要换成 `https` 域名。`fcm:<token>`、`bark:https://…` 这类不带主机名的自定义前缀地址不受这条限制，由宿主注入的推送通道（`webPush`）自己认格式（`file:`、`data:` 等本地取数前缀除外）。
 - **`firstSendTime` / `nextSendAt` 只收 ISO 8601 字符串**：`YYYY-MM-DD[THH:mm[:ss[.fff]][Z|±hh:mm]]`（时区可省，`±hhmm` 也认，小数秒最多 9 位；以 `isValidISO8601` 为准）。空格分隔的日期时间、RFC 2822、数字时间戳都不收。
 - **过期收场也撤收件箱**：错过触发时刻太久按过期收场（`expired` / `fast_forwarded`）的任务，名下所有还没投递、没 ack 的收件箱行都撤掉，包括之前几次 occurrence 留下的。
