@@ -419,6 +419,7 @@ export async function runAgenticFire({ task, decryptedPayload, userKey, ctx }) {
     userId: task.user_id,
     userKey,
     maxStateValueBytes: ctx.maxStateValueBytes,
+    clientStateQuota: ctx.clientStateQuota,
     now: nowFn,
   });
   const writeState = async (namespace, entries) => {

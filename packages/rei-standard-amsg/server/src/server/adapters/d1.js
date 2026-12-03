@@ -1446,6 +1446,93 @@ export class D1Adapter {
   }
 
   /**
+   * 几个命名空间各自的逻辑条目占了多少存储字节（`clientStateQuota` 守配额用）。
+   *
+   * 每个根行回 key、updated_at 和 stored_bytes = 根行 value 的字节数 + 它名下切片行
+   * value 的字节数合计，按 updated_at、key 升序（淘汰顺序）。不取 value 本体。
+   *
+   * 口径用 `octet_length(value)`：SQLite 文档写明参数是表的列时它不读内容，只看记录
+   * 头里登记的长度（3.43 起有；workerd 的函数白名单里有它）。`length()` 对 TEXT 要把
+   * 整段内容读出来数字符，`length(CAST(value AS BLOB))` 也要读内容；几百 MB 的命名空
+   * 间每次 PUT 读一遍等于把 value 全扫一次。本地实测 600 条 × 400KB：octet_length
+   * 不到 1ms，length 约 80ms。
+   *
+   * 读到的行数 = 根行数 + 切片行数（根行走 (namespace, updated_at) 索引，切片走主键
+   * 范围），和存储字节数无关。没有根行的孤儿切片不计——它们挂不到任何条目上，淘汰
+   * 也删不到。全部语句一次 batch()，算一次 D1 查询。
+   *
+   * @param {string} userId
+   * @param {Array<{ namespace: string, chunkNamespace: string }>} targets
+   * @returns {Promise<Array<Array<{ key: string, updatedAt: number, storedBytes: number }>>>} 与 targets 一一对应
+   */
+  async getClientStateUsage(userId, targets) {
+    if (!Array.isArray(targets) || targets.length === 0) return [];
+    const SQL =
+      `SELECT r.key AS key, r.updated_at AS updated_at,
+         octet_length(r.value) + COALESCE((
+           SELECT SUM(octet_length(c.value)) FROM client_state c
+           WHERE c.user_id = r.user_id AND c.namespace = ?
+             AND c.key >= r.key || char(31) AND c.key < r.key || char(32)
+         ), 0) AS stored_bytes
+       FROM client_state r
+       WHERE r.user_id = ? AND r.namespace = ?
+       ORDER BY r.updated_at ASC, r.key ASC`;
+    const statements = targets.map((t) => this._db.prepare(SQL).bind(t.chunkNamespace, userId, t.namespace));
+    let results;
+    if (statements.length === 1) {
+      results = [await statements[0].all()];
+    } else if (typeof this._db.batch === 'function') {
+      results = await this._db.batch(statements);
+    } else {
+      results = [];
+      for (const stmt of statements) results.push(await stmt.all());
+    }
+    return results.map((res) => (res.results || []).map((row) => ({
+      key: row.key,
+      updatedAt: Number(row.updated_at),
+      storedBytes: Number(row.stored_bytes || 0),
+    })));
+  }
+
+  /**
+   * 为守配额整条淘汰几个逻辑条目，一次 batch()（D1 的 batch 是事务），不会删出半截。
+   *
+   * 每个 victim 两条语句：根行按 key 删，带「updated_at 仍等于 victim.updatedAt」——
+   * 查完用量到这里之间被重写或续期过的条目不删；切片行按 key 前缀删，带
+   * `changes() > 0`，紧挨着的根行删掉了才删（那时这个前缀下的切片不是它的就是孤儿）。
+   * 删除触发器同步清掉云端归属元数据，和其他删除路径一样。
+   *
+   * @param {string} userId
+   * @param {Array<{ namespace: string, key: string, updatedAt: number, chunkNamespace: string, chunkKeyPrefix: string }>} victims
+   * @returns {Promise<number>} 删掉的根行数（= 淘汰的逻辑条目数）
+   */
+  async evictClientState(userId, victims) {
+    if (!Array.isArray(victims) || victims.length === 0) return 0;
+    const ROOT_SQL =
+      `DELETE FROM client_state
+       WHERE user_id = ? AND namespace = ? AND key = ? AND updated_at = ?`;
+    const CHUNKS_SQL =
+      `DELETE FROM client_state
+       WHERE user_id = ? AND namespace = ? AND key >= ? AND key < ?
+         AND changes() > 0`;
+    const statements = [];
+    for (const v of victims) {
+      statements.push(this._db.prepare(ROOT_SQL).bind(userId, v.namespace, v.key, v.updatedAt));
+      statements.push(this._db.prepare(CHUNKS_SQL).bind(
+        userId, v.chunkNamespace, v.chunkKeyPrefix, prefixRangeEnd(v.chunkKeyPrefix)
+      ));
+    }
+    let results;
+    if (typeof this._db.batch === 'function') {
+      results = await this._db.batch(statements);
+    } else {
+      results = [];
+      for (const stmt of statements) results.push(await stmt.run());
+    }
+    return results.filter((_, i) => i % 2 === 0).reduce((n, res) => n + ((res.meta.changes || 0) > 0 ? 1 : 0), 0);
+  }
+
+  /**
    * 例行清理：把指定命名空间下太久没更新的条目删掉（run-tick 每跳顺手调，
    * 附件默认保留 30 天，宿主 `clientStateTtl` 可覆盖或配置其他命名空间）。
    *

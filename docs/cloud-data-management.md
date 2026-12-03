@@ -189,3 +189,64 @@ snapshot as its pages. Clients should reuse it instead of immediately calling
 older clients; cursor pages retain the original snapshot and summary. Explicit
 refresh and deletion preview still build a fresh inventory to validate actual
 resources and their versions.
+
+## Client state storage quota
+
+`clientStateQuota` caps how many bytes one `client_state` namespace may occupy
+in the database. It sits next to `clientStateTtl` on the single-user server and
+Cloudflare Worker config:
+
+```js
+clientStateQuota: {
+  chat_images: { maxStoredBytes: 200 * 1024 * 1024 },
+}
+```
+
+Use it for namespaces that work as a cache of large values, such as content
+addressed by hash. TTL answers "how long may an unused entry stay"; a cache
+like that is limited by space instead. A D1 free-plan database holds 500 MB and
+every write fails once it is full, however recent the data is. Evicted entries
+are simply uploaded again by the client.
+
+How it behaves:
+
+- **Measured in stored bytes.** The quota counts the `value` column as stored:
+  the root row plus all chunk rows of values over 200 KB. Values are stored as
+  hex ciphertext, so the stored size is roughly twice the plaintext (plus 66
+  bytes per row). Keys and row overhead are not counted. Stored bytes are what
+  actually fills the database, and they can be measured without decrypting.
+- **Enforced at write time.** After `PUT /client-state` writes its entries, each
+  quota'd namespace that received a write is checked. If it is over the limit,
+  whole entries are evicted, oldest root `updated_at` first (ties by key), until
+  it is at or under the limit. A root row and its chunk rows are deleted in the
+  same transaction. Keys written by the same request are never evicted. The
+  response carries `data.evicted` when anything was evicted.
+- **"Used" means `updated_at`.** Writes and presence touches
+  (`POST /client-state/presence` with `touchOlderThanMs`) both refresh it, so a
+  client that touches an entry before referencing it keeps that entry from
+  being evicted first. There is no separate last-access column, so existing
+  databases need no schema change.
+- **A request that alone exceeds the quota** has its writes for that namespace
+  rejected and not stored: each appears in `data.rejected` with code
+  `STATE_QUOTA_EXCEEDED`, `storedBytes` (the request's total for the namespace)
+  and `maxStoredBytes`. Writing them would only push every other entry out and
+  still leave the namespace over the limit.
+- **Hooks.** `ctx.writeState()` uses the same enforcement; its result includes
+  `evicted`, and a call that alone exceeds the quota throws a `RangeError` with
+  `code: 'STATE_QUOTA_EXCEEDED'` before writing anything.
+- **Eviction errors are logged, not returned.** The entries were already
+  written, so the response still reports them; the next write evicts again.
+
+Cost per `PUT` into a quota'd namespace, on D1:
+
+| Step | D1 queries | Rows read | Rows written |
+|---|---|---|---|
+| Usage (one statement per quota'd namespace written, one batch) | 1 | roots + chunk rows of the namespace | 0 |
+| Eviction (two statements per evicted entry, one batch) | 0 or 1 | one per deleted row plus index probes | one per deleted row, plus metadata trigger writes |
+
+The usage query sums `octet_length(value)`. SQLite reads that from the record
+header without loading the value itself, so its cost follows the number of
+rows, not their size. Namespaces without a quota add no queries. Only the D1
+adapter implements the two adapter methods (`getClientStateUsage`,
+`evictClientState`); with other adapters the option has no effect and logs one
+warning. `GET /capabilities` lists `client-state-quota`.

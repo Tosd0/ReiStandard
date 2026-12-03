@@ -1129,7 +1129,8 @@ async function deliverTasks(ctx, tasks, fixedLeaseToken = null) {
           db: guardedDb,
           userId: task.user_id,
           userKey,
-          maxStateValueBytes: ctx.maxStateValueBytes
+          maxStateValueBytes: ctx.maxStateValueBytes,
+          clientStateQuota: ctx.clientStateQuota
         });
         // 结果出口也一并给：「这一条（这几条）没响」本身就常是要送回客户端
         // 的一条结果，宿主不用为这个场合另开一条回程（见 lib/result-emitter.js）。

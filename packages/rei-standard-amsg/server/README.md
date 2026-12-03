@@ -905,6 +905,28 @@ clientStateTtl: {
 
 `GET /capabilities` 的 features 里有 `client-state-ttl`。
 
+## `client_state` 的存储配额（`clientStateQuota`）
+
+TTL 管的是「多久没用就删」。按内容哈希存大值的缓存（比如聊天图片）真正要守的是总量：D1 免费库一个库 500MB，写满之后所有写入一起失败，什么时候写满跟条目新不新没关系。给这类命名空间配一个字节上限，写入时超出就淘汰最久没用的条目：
+
+```js
+clientStateQuota: {
+  chat_images: { maxStoredBytes: 200 * 1024 * 1024 },  // 这个命名空间最多占 200MB
+}
+```
+
+- **量的是落库字节，不是原文字节。** value 加密后以十六进制密文存储，落库大小约为原文的两倍（每行另加 66 字节），超过 200KB 的值连同切片行一起算。100MB 的图片原文大约要配 200MB。数的是 value 列，key 和行开销不计。
+- **什么时候淘汰**：`PUT /client-state` 写完之后，这个命名空间要是超了，就按条目的 `updated_at` 从旧到新整条删除（大值的根行和切片行在同一个事务里一起删），直到回到上限以内。同一次请求写的 key 不会被淘汰。被淘汰的条数在响应的 `data.evicted` 里，没有淘汰时不带这个字段。
+- **「最久没用」看 `updated_at`**：写入和 `POST /client-state/presence` 的 `touchOlderThanMs` 续期都会刷新它。客户端引用一个已有条目之前顺手续期，它就不会先被淘汰。
+- **一次请求自己就超限**：同一次请求写进这个命名空间的内容合计超过上限时，这些写入全部拒掉、一行不写，`data.rejected` 里逐条给 `STATE_QUOTA_EXCEEDED`，带 `storedBytes`（这批合计）和 `maxStoredBytes`。同一请求里别的命名空间照常写。
+- **被淘汰的条目由客户端重新上传**：用 presence 问一下哪些已经不在了，再补传。
+- hook 的 `writeState()` 走同一套：写完超限同样淘汰，返回值带 `evicted`；一次写入自己就超限时抛 `RangeError`（`code: 'STATE_QUOTA_EXCEEDED'`），一行不写。
+- 没配的命名空间不限量；`maxStoredBytes` 不是正整数的条目会被跳过并告警一次。不需要改表结构。
+- 淘汰本身出错只记日志，已经写进去的条目照常算成功，超出的部分等下一次写入再淘汰。
+- 代价：每次往配了配额的命名空间写入，多一次用量查询（读这个命名空间的全部根行和切片行，但不读 value 内容），有淘汰时再多一次删除。内置适配器里只有 D1 实现，其他适配器配了也不生效（告警一次）。
+
+`GET /capabilities` 的 features 里有 `client-state-quota`。
+
 ## 查询 key 在不在（`POST /client-state/presence`）
 
 按内容哈希当 key 存东西（比如聊天里的图片）时，每次上传前先问一句云端已经有哪些，只传没有的。这个端点只看 key 和时间戳，不把 value 读回来、也不解密，几 MB 的条目问一次也很便宜。

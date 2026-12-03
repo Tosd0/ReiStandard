@@ -30,6 +30,7 @@
  * @param {number} [config.maxToolIterations] - factory default LLM-round cap for the agentic loop (default 5).
  * @param {number} [config.totalTimeoutMs] - factory default wall-time ceiling for the agentic loop (default 240000).
  * @param {number} [config.maxStateValueBytes] - client_state 单条 value 的总上限（默认 5MB）。超过 200KB 的值由服务端透明分块存储（见 lib/state-chunks.js）。
+ * @param {Record<string, { maxStoredBytes: number }>} [config.clientStateQuota] - client_state 按命名空间的存储配额：`PUT /client-state` 与 hook 的 writeState 写完后，超过 maxStoredBytes（落库字节：密文 + 切片行）就按 updated_at 从旧到新淘汰整条条目。不配 = 不限量。
  * @param {number} [config.maxScheduledTasksPerFire] - 一次 fire 里 hook 用 ctx.scheduleTask() 最多能建几条后续任务（默认 2，0 表示不许自排）。
  * @param {number | ((task: Object) => number | undefined)} [config.maxGenerationRetries] - Retry limit before a complete batch is committed; defaults to maxDeliveryRetries.
  * @param {number} [config.maxDeliveryRetries] - 定时任务一次触发投递失败后最多再重试几次（默认 3，0 = 第一次失败就终审）。
@@ -111,6 +112,9 @@ export function createSingleUserServer(config) {
     maxToolIterations: config.maxToolIterations,
     totalTimeoutMs: config.totalTimeoutMs,
     maxStateValueBytes: config.maxStateValueBytes,
+    // client_state 按命名空间的存储配额（PUT 与 hook 的 writeState 共用，见
+    // lib/client-state-store.js 的 enforceClientStateQuota）。
+    clientStateQuota: config.clientStateQuota,
     // 推送发出（或发挂）之后的 hook（见 lib/agentic-fire.js 的 notifyAfterSend）。
     onAfterSend: config.onAfterSend,
     // 一次 fire 收尾的 hook，什么结局都会调一次（见 lib/agentic-fire.js 的

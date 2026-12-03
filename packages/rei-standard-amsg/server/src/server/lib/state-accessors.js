@@ -27,6 +27,8 @@ import {
   MAX_KEY_CHARS,
   stateValueBytes,
   writeClientStateEntries,
+  planClientStateQuota,
+  findOversizeQuotaNamespaces,
 } from './client-state-store.js';
 
 /**
@@ -36,7 +38,7 @@ import {
  *   拼回原文；不存在或切片不齐的 key 不出现）。`keys` 不管多少个，库里只查两次：根行一次、切片行一次
  *   （一个分块值都没有就只查一次）。`key` 与 `keys` 不能同时传。适配器不支持 client_state 时返回空
  *   数组——读不到状态，hook 走自己的兜底就行。
- * @property {(namespace: string, entries: Array<{ key: string, value: string|null, updatedAt?: number }>) => Promise<{ upserted: number, skipped: number, deleted: number, unknown?: number }>} writeState
+ * @property {(namespace: string, entries: Array<{ key: string, value: string|null, updatedAt?: number }>) => Promise<{ upserted: number, skipped: number, deleted: number, evicted?: number, unknown?: number }>} writeState
  *   批量写。`value` 是字符串 → 整条覆盖（不是追加，宿主自己序列化）；
  *   `value` 为 `null` → 删掉这个 key（连它的分块切片行一起）。`updatedAt`
  *   默认取当前时刻，语义与客户端同步一致：比库里已有值旧的写入（或删除）
@@ -64,10 +66,14 @@ import {
  * @param {string} args.userId
  * @param {string} args.userKey - per-user 存储密钥
  * @param {number} [args.maxStateValueBytes] - 单条 value 的字节上限（默认 5MB）
+ * @param {Record<string, { maxStoredBytes: number }>} [args.clientStateQuota] - 命名空间
+ *   存储配额，与 `PUT /client-state` 同一份配置、同一套淘汰（写完超限就淘汰最久没用的
+ *   条目，条数在返回值的 `evicted`）。这一次写进某个受限命名空间的内容合计就超过上限
+ *   时抛 RangeError（`code: 'STATE_QUOTA_EXCEEDED'`），一行都不写。
  * @param {() => number} [args.now] - 取当前时刻（测试可注入假时钟）
  * @returns {StateAccessors}
  */
-export function createStateAccessors({ db, userId, userKey, maxStateValueBytes, now }) {
+export function createStateAccessors({ db, userId, userKey, maxStateValueBytes, clientStateQuota, now }) {
   const nowFn = typeof now === 'function' ? now : Date.now;
   const valueCeiling = Number.isInteger(maxStateValueBytes) && maxStateValueBytes > 0
     ? maxStateValueBytes
@@ -187,9 +193,19 @@ export function createStateAccessors({ db, userId, userKey, maxStateValueBytes, 
       };
     });
 
+    // 和 PUT 同一道配额闸：这一次自己就超限，写进去也腾不出地方。hook 一次只写一个
+    // 命名空间，整次调用拒掉（抛错），不留半截。
+    const over = findOversizeQuotaNamespaces(normalized, planClientStateQuota(clientStateQuota)).get(namespace);
+    if (over) {
+      throw Object.assign(
+        new RangeError(`writeState: 写进 ${namespace} 的内容存储后约 ${over.storedBytes} 字节，超过它的配额 ${over.maxStoredBytes} 字节`),
+        { code: 'STATE_QUOTA_EXCEEDED', ...over }
+      );
+    }
+
     // 时钟一路传到底：条件写要拿服务端当前时刻认出「来自未来」的脏行，宿主注入
     // 假时钟时这条路也得跟着走，不然 hook 侧的写入还在读本机的钟。
-    return writeClientStateEntries({ db, userId, userKey, entries: normalized, now: nowFn });
+    return writeClientStateEntries({ db, userId, userKey, entries: normalized, now: nowFn, quota: clientStateQuota });
   };
 
   return { readState, writeState };

@@ -75,6 +75,126 @@ export function planClientStateCleanup(ttl, now) {
   return targets;
 }
 
+/** 已经就「这个 namespace 的配额配得不对」告过警的键（每个只说一次）。 */
+const warnedInvalidQuota = new Set();
+/** 配了配额、适配器却不支持按配额淘汰时只告警一次。 */
+let warnedQuotaUnsupported = false;
+
+/**
+ * 把 `clientStateQuota` 配置（`{ 命名空间: { maxStoredBytes } }`）整理成
+ * `Map<命名空间, 字节上限>`。上限不是正整数的条目跳过并告警（每个键只说一次）。
+ *
+ * @param {Record<string, { maxStoredBytes: number }>|null|undefined} quota
+ * @returns {Map<string, number>}
+ */
+export function planClientStateQuota(quota) {
+  const limits = new Map();
+  if (!quota || typeof quota !== 'object' || Array.isArray(quota)) return limits;
+  for (const [namespace, rule] of Object.entries(quota)) {
+    const max = rule && typeof rule === 'object' ? rule.maxStoredBytes : undefined;
+    if (!Number.isSafeInteger(max) || max <= 0) {
+      if (!warnedInvalidQuota.has(namespace)) {
+        warnedInvalidQuota.add(namespace);
+        console.warn(
+          `[amsg-server] clientStateQuota['${namespace}'].maxStoredBytes 不是正整数（收到 ${JSON.stringify(max)}），`
+          + '这个命名空间不限量'
+        );
+      }
+      continue;
+    }
+    limits.set(namespace, max);
+  }
+  return limits;
+}
+
+// encryptForStorage 的输出是 `iv(16 字节):authTag(16 字节):密文`，三段都是十六
+// 进制：每个明文字节存成 2 个字符，外加 32 + 1 + 32 + 1 = 66 个字符的固定开销。
+const ENCRYPTED_ROW_OVERHEAD = 66;
+
+/**
+ * 一个 value 落库后 value 列占多少字节（根行 + 全部切片行），和库里
+ * `octet_length(value)` 的合计一致（test/client-state-quota.test.mjs 钉着）。
+ * 不用真的加密就能算，PUT 和 writeState 写库之前拿它判断「这批自己就超配额」。
+ *
+ * @param {string} value
+ * @returns {number}
+ */
+export function storedStateBytes(value) {
+  const bytes = stateValueBytes(value);
+  if (bytes <= STATE_CHUNK_SLICE_BYTES) return 2 * bytes + ENCRYPTED_ROW_OVERHEAD;
+  const sliceCount = splitStateValue(value).length;
+  return buildChunkedRootValue(sliceCount).length + 2 * bytes + sliceCount * ENCRYPTED_ROW_OVERHEAD;
+}
+
+/**
+ * 一批条目里哪些配了配额的命名空间「光这一批的写入就超过上限」。这种命名空间
+ * 在这一批里的写入整组拒掉、不落库：写进去之后淘汰别人也腾不出地方（这批自己
+ * 的条目不会被淘汰）。删除（value 为 null）不占地方，不算也不拒。
+ *
+ * @param {Array<{ namespace: string, value: string|null }>} entries
+ * @param {Map<string, number>} limits - planClientStateQuota 的结果
+ * @returns {Map<string, { storedBytes: number, maxStoredBytes: number }>} 超限的命名空间
+ */
+export function findOversizeQuotaNamespaces(entries, limits) {
+  const totals = new Map();
+  for (const entry of entries) {
+    if (typeof entry.value !== 'string' || !limits.has(entry.namespace)) continue;
+    totals.set(entry.namespace, (totals.get(entry.namespace) || 0) + storedStateBytes(entry.value));
+  }
+  const oversize = new Map();
+  for (const [namespace, storedBytes] of totals) {
+    const maxStoredBytes = limits.get(namespace);
+    if (storedBytes > maxStoredBytes) oversize.set(namespace, { storedBytes, maxStoredBytes });
+  }
+  return oversize;
+}
+
+/**
+ * 写完之后，把配了配额且这次有写入的命名空间压回上限以内：按根行 `updated_at`
+ * 从旧到新（同戳按 key）整条淘汰，这一批自己写的 key 不淘汰。
+ *
+ * 查询次数是常数：所有命名空间的用量一次 batch 查完，淘汰（每个条目的根行与切片
+ * 行）再一次 batch 删完，一次事务，不会删出半截条目。
+ *
+ * @returns {Promise<number>} 淘汰掉的逻辑条目数
+ */
+async function enforceClientStateQuota({ db, userId, limits, protectedKeys }) {
+  if (protectedKeys.size === 0) return 0;
+  if (typeof db.getClientStateUsage !== 'function' || typeof db.evictClientState !== 'function') {
+    if (!warnedQuotaUnsupported) {
+      warnedQuotaUnsupported = true;
+      console.warn('[amsg-server] 配了 clientStateQuota，但当前数据库适配器不支持按配额淘汰，配额不生效');
+    }
+    return 0;
+  }
+  const namespaces = [...protectedKeys.keys()];
+  const usage = await db.getClientStateUsage(userId, namespaces.map((namespace) => ({
+    namespace, chunkNamespace: chunkNamespaceFor(namespace),
+  })));
+
+  const victims = [];
+  namespaces.forEach((namespace, i) => {
+    const own = protectedKeys.get(namespace);
+    const roots = usage[i] || [];
+    let total = roots.reduce((sum, root) => sum + root.storedBytes, 0);
+    // roots 已按 updated_at、key 升序排好。
+    for (const root of roots) {
+      if (total <= limits.get(namespace)) break;
+      if (own.has(root.key)) continue;
+      victims.push({
+        namespace,
+        key: root.key,
+        updatedAt: root.updatedAt,
+        chunkNamespace: chunkNamespaceFor(namespace),
+        chunkKeyPrefix: chunkKeyPrefixFor(root.key),
+      });
+      total -= root.storedBytes;
+    }
+  });
+  if (victims.length === 0) return 0;
+  return db.evictClientState(userId, victims);
+}
+
 /**
  * 把逻辑条目写进 client_state。条目要么是覆盖写（`value` 是字符串），要么是
  * 删除（`value` 为 `null`）：
@@ -108,7 +228,12 @@ export function planClientStateCleanup(ttl, now) {
  *   比较用它（写进行的 updated_at 列）；没带照旧用 `updatedAt`。
  * @param {() => number} [args.now] - 取服务端当前时刻（测试可注入假时钟）。适配器
  *   拿它认出库里「来自未来」的脏行。
- * @returns {Promise<{ upserted: number, skipped: number, deleted: number, unknown?: number, skippedEntries: Array<{ namespace: string, key: string }> }>}
+ * @param {Record<string, { maxStoredBytes: number }>} [args.quota] - `clientStateQuota`
+ *   配置。写完后把这批有写入的、配了配额的命名空间压回上限以内（见
+ *   enforceClientStateQuota）。「这批自己就超限」要由调用方先用
+ *   findOversizeQuotaNamespaces 拦掉，这里不再检查。
+ * @returns {Promise<{ upserted: number, skipped: number, deleted: number, evicted?: number, unknown?: number, skippedEntries: Array<{ namespace: string, key: string }> }>}
+ *   `evicted`：为守配额淘汰掉的逻辑条目数（不含这批自己的条目），有淘汰时才带。
  *   `upserted` / `skipped` / `deleted` 按逻辑条目计（切片行不计）。旧适配器
  *   回执不完整时，未能确认的逻辑写入计入可选的 `unknown`。四者之和等于条目数。
  *   `deleted` 是删除之后 key 已不在库里的条数——删掉了、或本来就没有，
@@ -117,7 +242,7 @@ export function planClientStateCleanup(ttl, now) {
  *   outcomes / cleanupOutcomes 时，仅整批物理行写入成功可折算成逻辑计数；其余写入计入 unknown，删除一律
  *   按「已删」计）。
  */
-export async function writeClientStateEntries({ db, userId, userKey, entries, now }) {
+export async function writeClientStateEntries({ db, userId, userKey, entries, now, quota }) {
   const nowFn = typeof now === 'function' ? now : Date.now;
   // 整批取一次，两处共用：下面钳护栏值的上限是它，传给适配器认「库里那行来自未来」
   // 的判据也是它。分两次取的话，同一批里会出现「按 t1 钳自己、却拿 t2 去判别人是不是
@@ -248,7 +373,30 @@ export async function writeClientStateEntries({ db, userId, userKey, entries, no
       deleted++;
     }
   }
-  return { upserted, skipped, deleted, skippedEntries, ...(unknown > 0 ? { unknown } : {}) };
+
+  // 配额按空间守而不只靠 TTL：D1 库写满后所有写入一起失败，跟条目多新无关。
+  // 写入之后才守：先写后删，这批的写入失败时不会白白淘汰别人。
+  const limits = planClientStateQuota(quota);
+  /** 这批有写入的受限命名空间 → 这批写的 key（不会被淘汰）。 */
+  const protectedKeys = new Map();
+  for (const entry of entries) {
+    if (entry.value === null || !limits.has(entry.namespace)) continue;
+    if (!protectedKeys.has(entry.namespace)) protectedKeys.set(entry.namespace, new Set());
+    protectedKeys.get(entry.namespace).add(entry.key);
+  }
+  // 淘汰失败不连累已经落库的写入：响应照实报写入结果，超出的部分下一次写入再淘汰。
+  let evicted = 0;
+  try {
+    evicted = await enforceClientStateQuota({ db, userId, limits, protectedKeys });
+  } catch (error) {
+    console.warn('[amsg-server] clientStateQuota 淘汰失败（写入已完成）:', error && error.message);
+  }
+
+  return {
+    upserted, skipped, deleted, skippedEntries,
+    ...(unknown > 0 ? { unknown } : {}),
+    ...(evicted > 0 ? { evicted } : {}),
+  };
 }
 
 /**

@@ -17,7 +17,9 @@
  *                                        data.skippedEntries 里逐条回报。entry 的
  *                                        value 传 null = 删掉这个 key，连切片行一起，
  *                                        同一套 last-write-wins；删掉的条数在
- *                                        data.deleted）
+ *                                        data.deleted。配了 clientStateQuota 的命名
+ *                                        空间写完超限时淘汰最久没用的条目，条数在
+ *                                        data.evicted）
  *   GET    /client-state?namespace=<ns>  one namespace's entries (decrypted, response re-encrypted)
  *                                        （密文解不开的 key 不进 entries，列在
  *                                        undecryptable: [{ key, updatedAt, code }]）
@@ -60,6 +62,8 @@ import {
   stateValueBytes,
   writeClientStateEntries,
   queryClientStatePresence,
+  planClientStateQuota,
+  findOversizeQuotaNamespaces,
 } from '../lib/client-state-store.js';
 import { validOwner, validOwnerGeneration } from '../lib/cloud-data-guard.js';
 import { STORED_DATA_UNDECRYPTABLE_CODE } from '../lib/errors.js';
@@ -197,7 +201,7 @@ export function createClientStateHandler(ctx) {
       : DEFAULT_MAX_STATE_VALUE_BYTES;
 
     // 逐条校验：坏条目只拒它自己（进 rejected），好条目照常入库。
-    const accepted = [];
+    const valid = [];
     const rejected = [];
     for (let i = 0; i < entries.length; i++) {
       const rejection = validateEntry(entries[i], i, maxValueBytes);
@@ -207,9 +211,25 @@ export function createClientStateHandler(ctx) {
         const entry = entries[i];
         // builtAt 归一成 version（两个名字同一个语义，见 validateEntry）。
         const guard = entry.version ?? entry.builtAt;
-        accepted.push(guard !== undefined ? { ...entry, version: guard } : entry);
+        valid.push({ index: i, entry: guard !== undefined ? { ...entry, version: guard } : entry });
       }
     }
+
+    // 配了 clientStateQuota 的命名空间：这批自己的写入就超过上限时整组拒掉——写进
+    // 去也腾不出地方（这批自己的条目不会被淘汰），只会把别的条目全挤掉。
+    const quotaLimits = planClientStateQuota(ctx.clientStateQuota);
+    const oversize = findOversizeQuotaNamespaces(valid.map((item) => item.entry), quotaLimits);
+    const accepted = [];
+    for (const { index, entry } of valid) {
+      const over = typeof entry.value === 'string' ? oversize.get(entry.namespace) : undefined;
+      if (over) {
+        rejected.push(rejectEntry(entry, index, 'STATE_QUOTA_EXCEEDED',
+          `entries[${index}]：这批写进命名空间 ${entry.namespace} 的内容合计超过它的存储配额`, over));
+      } else {
+        accepted.push(entry);
+      }
+    }
+    rejected.sort((a, b) => a.index - b.index);
 
     if (typeof db.upsertClientState !== 'function') {
       return err(501, 'CLIENT_STATE_NOT_SUPPORTED', '当前数据库适配器不支持 client_state');
@@ -217,12 +237,16 @@ export function createClientStateHandler(ctx) {
 
     // 落库（加密 + 大值分块 + 旧切片清理 + value:null 的删除）与 hook 的
     // ctx.writeState() 共用 lib/client-state-store.js。
-    const { upserted, skipped, deleted, skippedEntries, unknown } = await writeClientStateEntries({ db, userId, userKey, entries: accepted });
+    const { upserted, skipped, deleted, evicted, skippedEntries, unknown } = await writeClientStateEntries({
+      db, userId, userKey, entries: accepted, quota: ctx.clientStateQuota,
+    });
 
     const data = { upserted, skipped };
     if (unknown > 0) data.unknown = unknown;
     // 有 key 被删掉才带 deleted：不含删除的请求，响应形状与从前一字不差。
     if (deleted > 0) data.deleted = deleted;
+    // 为守 clientStateQuota 淘汰掉的旧条目数，同样只在有淘汰时才带。
+    if (evicted > 0) data.evicted = evicted;
     // 被 last-write-wins（含 version 护栏）拦下的 key 逐条回报：带护栏的写入
     // 方要靠它区分「写进去了」和「库里已有更新的数据、这次被忽略」。删除被
     // 拦下的也在这里（库里那行比这次的 updatedAt 新，行留着没删）。

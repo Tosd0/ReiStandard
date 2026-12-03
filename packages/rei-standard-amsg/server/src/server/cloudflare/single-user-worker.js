@@ -89,6 +89,10 @@
  * 之后，cron 每跳顺手把这些命名空间下超过天数没更新的条目清掉——放旁路大内容
  * 的命名空间用得上，见 lib/run-tick.js。
  *
+ * 要按空间而不是按时间限量，配 `clientStateQuota`（`{ 命名空间: { maxStoredBytes } }`）：
+ * 写入后这个命名空间占的存储字节超过上限，就淘汰最久没用的条目，见
+ * lib/client-state-store.js。
+ *
  * 工厂的第二个参数是 worker 级选项：
  *   - `onError`：fetch / cron / instant 起跳器任何一段出错都调它一次。它故意放在 buildConfig
  *     外面：buildConfig 自己抛错（少个 binding、环境变量丢了）时，配置里的东西
@@ -342,6 +346,8 @@ export function createSingleUserCloudflareWorker(buildConfig, options = {}) {
       totalTimeoutMs: cfg.totalTimeoutMs,
       // hook 的 ctx.writeState() 用它判断单条 value 的上限，和 PUT /client-state 同一个配置。
       maxStateValueBytes: cfg.maxStateValueBytes,
+      // hook 的 ctx.writeState() 守的命名空间存储配额，和 PUT /client-state 同一个配置。
+      clientStateQuota: cfg.clientStateQuota,
       // hook 的 ctx.scheduleTask() 单次 fire 建任务的条数上限（默认 2）。
       maxScheduledTasksPerFire: cfg.maxScheduledTasksPerFire,
       // 任务错过触发时刻太久（> 60 分钟）不再补发时的回执 hook：
