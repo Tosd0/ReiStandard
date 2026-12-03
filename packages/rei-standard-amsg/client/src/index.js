@@ -28,7 +28,7 @@
  *   await client.scheduleMessage({ ... });
  */
 
-import { base64UrlToBytes, validateAvatarUrl } from '@rei-standard/amsg-shared';
+import { base64UrlToBytes, bytesToBase64, validateAvatarUrl } from '@rei-standard/amsg-shared';
 
 // `TextEncoder` is stateless — hoist once instead of allocating a fresh
 // instance for every encrypt + payload-size check.
@@ -2314,12 +2314,8 @@ export class ReiClient {
 
   /** @private */
   _toBase64(uint8) {
-    // Chunked so a multi-MB value does not allocate one string per byte.
-    let binary = '';
-    for (let i = 0; i < uint8.length; i += 0x8000) {
-      binary += String.fromCharCode.apply(null, uint8.subarray(i, i + 0x8000));
-    }
-    return btoa(binary);
+    // shared 的查表实现：几 MB 的请求体比拼二进制串再 btoa 快几倍，输出逐字相同。
+    return bytesToBase64(uint8);
   }
 
   /** @private */
