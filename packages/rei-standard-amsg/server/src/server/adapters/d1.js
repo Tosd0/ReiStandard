@@ -1296,13 +1296,40 @@ export class D1Adapter {
   }
 
   /**
-   * Entries of one namespace (values still encrypted); optional exact/prefix selection.
+   * Entries of one namespace (values still encrypted); optional selection.
+   *
+   * 选法（最多一种）：
+   *   - `key`：精确匹配这一个 key；
+   *   - `keyPrefix`：这个前缀名下的全部行；
+   *   - `keys`：精确匹配这几个 key。多时按 D1 单条语句 100 个绑定参数的上限切成
+   *     几条 IN（见 chunkForBoundParams）；
+   *   - `keyPrefixes`：每个前缀名下的全部行，每个前缀一条语句（取大值切片用）。
+   * 前缀一律走字典序范围，不用 LIKE，理由同 upsertClientState。多条语句放进一次
+   * batch()：Cloudflare 按调用次数算 D1 查询（免费套餐每次 Worker 调用 50 次），
+   * 一次 batch 只算一次，查询次数不随 key 数增长。
+   *
+   * 单条语句内按 key 升序；`keys` / `keyPrefixes` 切成多条时只是逐条拼接，不保证
+   * 整体有序。
    *
    * @param {string} userId
    * @param {string} namespace
+   * @param {{ key?: string, keyPrefix?: string, keys?: string[], keyPrefixes?: string[] }} [options]
    * @returns {Promise<Array<{ namespace: string, key: string, value: string, updated_at: number }>>}
    */
   async getClientState(userId, namespace, options = {}) {
+    const SELECT = 'SELECT namespace, key, value, updated_at FROM client_state WHERE user_id = ? AND namespace = ?';
+    if (options.keys !== undefined) {
+      return this._allStatements(this._prepareInClauseStatements(
+        (placeholders) => `${SELECT} AND key IN (${placeholders}) ORDER BY key ASC`,
+        [userId, namespace],
+        options.keys
+      ));
+    }
+    if (options.keyPrefixes !== undefined) {
+      return this._allStatements(options.keyPrefixes.map((prefix) => this._db
+        .prepare(`${SELECT} AND key >= ? AND key < ? ORDER BY key ASC`)
+        .bind(userId, namespace, prefix, prefixRangeEnd(prefix))));
+    }
     const params = [userId, namespace];
     let selector = '';
     if (options.key !== undefined) {
@@ -1312,13 +1339,29 @@ export class D1Adapter {
       selector = ' AND key >= ? AND key < ?';
       params.push(options.keyPrefix, prefixRangeEnd(options.keyPrefix));
     }
-    const res = await this._db.prepare(
-      `SELECT namespace, key, value, updated_at
-       FROM client_state
-       WHERE user_id = ? AND namespace = ?${selector}
-       ORDER BY key ASC`
-    ).bind(...params).all();
+    const res = await this._db.prepare(`${SELECT}${selector} ORDER BY key ASC`).bind(...params).all();
     return res.results || [];
+  }
+
+  /**
+   * 跑一组只读语句，结果逐条拼接。一条就单发；多条进一次 batch()（D1 按一次
+   * 查询计）；没有 batch() 的绑定退回顺序执行。
+   *
+   * @private
+   * @param {any[]} statements - 已经 bind 好的 SELECT
+   * @returns {Promise<any[]>}
+   */
+  async _allStatements(statements) {
+    if (statements.length === 0) return [];
+    if (statements.length === 1) return (await statements[0].all()).results || [];
+    let results;
+    if (typeof this._db.batch === 'function') {
+      results = await this._db.batch(statements);
+    } else {
+      results = [];
+      for (const stmt of statements) results.push(await stmt.all());
+    }
+    return results.flatMap((res) => res.results || []);
   }
 
   /**
@@ -1339,7 +1382,7 @@ export class D1Adapter {
    * @returns {Promise<Array<{ key: string, updated_at: number, value_prefix?: string }>>}
    */
   async getClientStateStamps(userId, namespace, { keys, keyPrefixes } = {}) {
-    const statements = keys
+    return this._allStatements(keys
       ? this._prepareInClauseStatements(
         (placeholders) => `SELECT key, updated_at, substr(value, 1, 64) AS value_prefix
           FROM client_state
@@ -1350,17 +1393,7 @@ export class D1Adapter {
       : (keyPrefixes || []).map((prefix) => this._db.prepare(
         `SELECT key, updated_at FROM client_state
          WHERE user_id = ? AND namespace = ? AND key >= ? AND key < ?`
-      ).bind(userId, namespace, prefix, prefixRangeEnd(prefix)));
-    if (statements.length === 0) return [];
-    if (statements.length === 1) return (await statements[0].all()).results || [];
-    let results;
-    if (typeof this._db.batch === 'function') {
-      results = await this._db.batch(statements);
-    } else {
-      results = [];
-      for (const stmt of statements) results.push(await stmt.all());
-    }
-    return results.flatMap((res) => res.results || []);
+      ).bind(userId, namespace, prefix, prefixRangeEnd(prefix))));
   }
 
   /**

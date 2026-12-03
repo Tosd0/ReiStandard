@@ -1,5 +1,5 @@
 /**
- * hook 手里的 client_state 读写口：`readState(namespace, { key }?)` /
+ * hook 手里的 client_state 读写口：`readState(namespace, { key | keys }?)` /
  * `writeState(namespace, entries)`。
  *
  * 读到和写出的都是客户端 `GET/PUT /client-state` 那套数据（加密、大值分块、
@@ -18,6 +18,7 @@ import {
   INTERNAL_STATE_CHAR_RE,
   chunkNamespaceFor,
   chunkKeyPrefixFor,
+  parseChunkedRootCount,
   resolveClientStateEntries,
 } from './state-chunks.js';
 import {
@@ -30,9 +31,11 @@ import {
 
 /**
  * @typedef {Object} StateAccessors
- * @property {(namespace: string, options?: { key?: string }) => Promise<Array<{ namespace: string, key: string, value: string, updatedAt: number }>>} readState
- *   一个 namespace 下的全部条目，或指定 key 的零至一条（值已解密、分块的已拼回原文）。适配器不支持
- *   client_state 时返回空数组——读不到状态，hook 走自己的兜底就行。
+ * @property {(namespace: string, options?: { key?: string, keys?: string[] }) => Promise<Array<{ namespace: string, key: string, value: string, updatedAt: number }>>} readState
+ *   一个 namespace 下的全部条目，或指定 key 的零至一条，或 `keys` 里存在的那些（值已解密、分块的已
+ *   拼回原文；不存在或切片不齐的 key 不出现）。`keys` 不管多少个，库里只查两次：根行一次、切片行一次
+ *   （一个分块值都没有就只查一次）。`key` 与 `keys` 不能同时传。适配器不支持 client_state 时返回空
+ *   数组——读不到状态，hook 走自己的兜底就行。
  * @property {(namespace: string, entries: Array<{ key: string, value: string|null, updatedAt?: number }>) => Promise<{ upserted: number, skipped: number, deleted: number, unknown?: number }>} writeState
  *   批量写。`value` 是字符串 → 整条覆盖（不是追加，宿主自己序列化）；
  *   `value` 为 `null` → 删掉这个 key（连它的分块切片行一起）。`updatedAt`
@@ -70,21 +73,51 @@ export function createStateAccessors({ db, userId, userKey, maxStateValueBytes, 
     ? maxStateValueBytes
     : DEFAULT_MAX_STATE_VALUE_BYTES;
 
-  const readState = async (namespace, { key } = {}) => {
+  const invalidKey = (key) => typeof key !== 'string' || !key.trim() || key.length > MAX_KEY_CHARS || INTERNAL_STATE_CHAR_RE.test(key);
+
+  const readState = async (namespace, { key, keys } = {}) => {
     if (typeof namespace !== 'string' || !namespace.trim()) {
       throw new TypeError('readState(namespace) requires a non-empty string');
     }
-    if (key !== undefined && (typeof key !== 'string' || !key.trim() || key.length > MAX_KEY_CHARS || INTERNAL_STATE_CHAR_RE.test(key))) {
+    if (key !== undefined && keys !== undefined) {
+      throw new TypeError('readState: key and keys cannot be used together');
+    }
+    if (key !== undefined && invalidKey(key)) {
       throw new TypeError(`readState key must be a non-empty string of at most ${MAX_KEY_CHARS} characters without control characters`);
     }
+    if (keys !== undefined) {
+      if (!Array.isArray(keys) || keys.length === 0 || keys.length > MAX_STATE_ENTRIES_PER_BATCH) {
+        throw new TypeError(`readState keys must be a non-empty array of at most ${MAX_STATE_ENTRIES_PER_BATCH} keys`);
+      }
+      if (keys.some(invalidKey)) {
+        throw new TypeError(`readState keys must be non-empty strings of at most ${MAX_KEY_CHARS} characters without control characters`);
+      }
+    }
     if (!db || typeof db.getClientState !== 'function') return [];
+
+    const chunkNamespace = chunkNamespaceFor(namespace);
+    if (keys !== undefined) {
+      const wanted = new Set(keys);
+      const rows = await db.getClientState(userId, namespace, { keys: [...wanted] });
+      // 老适配器可能忽略 keys / keyPrefixes、把整个命名空间读回来：解密前按 key
+      // 过滤根行，切片行反正按存储 key 查表，多读的不影响结果。
+      const roots = rows.filter((row) => wanted.has(row.key));
+      return resolveClientStateEntries(
+        roots,
+        () => db.getClientState(userId, chunkNamespace, {
+          keyPrefixes: roots.filter((row) => parseChunkedRootCount(row.value) !== null).map((row) => chunkKeyPrefixFor(row.key)),
+        }),
+        (value) => decryptFromStorage(value, userKey)
+      );
+    }
+
     const rows = await db.getClientState(userId, namespace, key === undefined ? undefined : { key });
     // 分块存储的值在这里拼回原文（见 state-chunks.js）；块不齐全的 key 视为
     // 不存在 —— hook 作者拿到的与客户端写入的一致，永远不会是半截数据。
     return resolveClientStateEntries(
       // 老适配器可能忽略第三个参数，仍在解密前过滤根行，保持返回契约。
       key === undefined ? rows : rows.filter((row) => row.key === key),
-      () => db.getClientState(userId, chunkNamespaceFor(namespace), key === undefined ? undefined : { keyPrefix: chunkKeyPrefixFor(key) }),
+      () => db.getClientState(userId, chunkNamespace, key === undefined ? undefined : { keyPrefix: chunkKeyPrefixFor(key) }),
       (value) => decryptFromStorage(value, userKey)
     );
   };

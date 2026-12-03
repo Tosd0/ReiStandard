@@ -533,7 +533,7 @@ hook 在 `pushPayloads` 里自己写了这几个字段的话会被库覆盖：�
 
 | ctx 上的口子 | 干什么 |
 |---|---|
-| `readState(ns, { key }?)` / `writeState(ns, entries)` | 读写 `client_state`，按 key 读取时只返回零至一条完整值 |
+| `readState(ns, { key }?)` / `readState(ns, { keys })` / `writeState(ns, entries)` | 读写 `client_state`，按 key 读取时只返回零至一条完整值；`keys` 一次读多个 key（≤ 200 个），只返回存在的那些 |
 | `storeAttachment(value, options?)` | 保存本次触发的附件，返回可放进结果里的完整引用 |
 | `listTasks(options?)` | 分页读取当前用户名下的实际任务，默认带 metadata |
 | `emitResult(payload)` | 给客户端送一条**不是聊天内容**的结果（落收件箱 + 推送） |
@@ -571,7 +571,9 @@ async onBeforeFire(ctx) {
 }
 ```
 
-宿主负责校验引用、控制输入是否可修改，以及设置所有者和保留时间。`readState(ns, { key })` 返回零至一条已解密、已拼好分块的记录；`readState(ns)` 读取整个命名空间。D1 按索引选根行，只读取它的分块范围。旧自定义适配器忽略选择参数时仍会过滤返回结果，但底层可能读取整个命名空间；实现 `getClientState(userId, namespace, { key?, keyPrefix? })` 才能获得同样的读取范围。
+宿主负责校验引用、控制输入是否可修改，以及设置所有者和保留时间。`readState(ns, { key })` 返回零至一条已解密、已拼好分块的记录；`readState(ns)` 读取整个命名空间。D1 按索引选根行，只读取它的分块范围。旧自定义适配器忽略选择参数时仍会过滤返回结果，但底层可能读取整个命名空间；实现 `getClientState(userId, namespace, { key?, keyPrefix?, keys?, keyPrefixes? })` 才能获得同样的读取范围。
+
+要读十几二十个 key 时用 `readState(ns, { keys })`，别逐个 `{ key }` 地读：逐个读每个 key 要查两次库，Cloudflare 免费套餐每次 Worker 调用最多 50 次 D1 查询，很快就撞上限。`keys` 不管多少个都只查两次（根行一次、分块切片一次，没有分块值时只查一次）；不存在或分块不齐的 key 不出现在结果里。`key` 和 `keys` 不能同时传。`GET /capabilities` 的 features 里有 `read-state-keys`。
 
 自定义加密受理路由可从包根或 `@rei-standard/amsg-server/cloudflare` 导入 `deriveUserEncryptionKey`、`decryptPayload`、`encryptPayload`。Cloudflare 子路径使用 Web Crypto，不需要导入私有文件或 Node 依赖。
 

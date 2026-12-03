@@ -60,6 +60,7 @@ const EXPECTED_FEATURES = [
   'client-state-namespaces',
   'client-state-delete-namespace',
   'client-state-presence',
+  'read-state-keys',
   'llm-credentials-delete-prefix',
   'outbox-delete',
   'llm-permanent-errors',

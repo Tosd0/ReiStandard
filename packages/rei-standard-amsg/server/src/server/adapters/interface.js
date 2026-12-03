@@ -138,8 +138,12 @@
  *   `cleanupOutcomes`（可选）逐条报告 cleanups[i] 的结局：精确 key 形态回 `true`（这个 key 的行已不在——
  *   删掉了或本来就没有）/ `false`（行还在，库里那行更新、删除被条件写拦下）；前缀形态回 `null`。
  *   调用方靠它把被拦下的删除计入 skippedEntries；缺席时删除一律按「已删」计。
- * @property {(userId: string, namespace: string, options?: { key?: string, keyPrefix?: string }) => Promise<Array<{namespace: string, key: string, value: string, updated_at: number}>>} [getClientState]
+ * @property {(userId: string, namespace: string, options?: { key?: string, keyPrefix?: string, keys?: string[], keyPrefixes?: string[] }) => Promise<Array<{namespace: string, key: string, value: string, updated_at: number}>>} [getClientState]
  *   (optional; single-user/D1 only) All entries of one namespace; values still encrypted.
+ *   选法最多一种：`key` 精确一个、`keyPrefix` 一个前缀名下全部、`keys` 精确多个、`keyPrefixes`
+ *   多个前缀名下全部。`keys` / `keyPrefixes` 是 hook 的 `readState(ns, { keys })` 用的，要求一次调用
+ *   内查完（D1 用 batch，查询次数不随 key 数增长）。忽略这几个选项、返回整个命名空间的老适配器结果
+ *   仍正确（调用方会按 key 过滤），只是多读。
  * @property {(userId: string) => Promise<number>} [clearClientState]
  *   (optional; single-user/D1 only) Delete every entry of this user; returns rows deleted.
  * @property {(userId: string, opts?: { limit?: number, foldPrefix?: string|null }) => Promise<Array<{ namespace: string, entry_count: number, byte_size: number, updated_at: number }>>} [listClientStateNamespaces]
