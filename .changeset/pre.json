@@ -16,6 +16,7 @@
     "amsg-instant-body-limit",
     "amsg-llm-timeout-600s",
     "amsg-server-client-state-presence",
+    "amsg-server-client-state-quota",
     "amsg-server-custom-push-endpoints",
     "amsg-server-defer-reschedule",
     "amsg-server-instant-background",
