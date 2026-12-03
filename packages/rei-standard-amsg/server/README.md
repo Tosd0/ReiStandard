@@ -903,6 +903,33 @@ clientStateTtl: {
 
 `GET /capabilities` 的 features 里有 `client-state-ttl`。
 
+## 查询 key 在不在（`POST /client-state/presence`）
+
+按内容哈希当 key 存东西（比如聊天里的图片）时，每次上传前先问一句云端已经有哪些，只传没有的。这个端点只看 key 和时间戳，不把 value 读回来、也不解密，几 MB 的条目问一次也很便宜。
+
+鉴权和加密头与 `PUT /client-state` 一样（`X-User-Id`、`X-Payload-Encrypted: true`、`X-Encryption-Version: 1`，请求体是加密信封）。解密后的请求体：
+
+```js
+{
+  namespace: 'chat_images',
+  keys: ['<sha256>', '<sha256>'],   // 1-200 个，重复的自动去重
+  touchOlderThanMs: 7 * 86400000,   // 可选：顺手给够旧的条目续期
+}
+```
+
+响应是明文：
+
+```js
+{ success: true, data: { present: [{ key, updatedAt }], missing: [key, ...] } }
+```
+
+- **present 的意思是「现在去 `GET /client-state` 读得出完整值」**。大值分块存储的条目，切片要齐全且和根行是同一次写入；切片缺了（比如 TTL 清理清到一半）就算 missing，跟读取的判据一致。
+- **不解密**，所以密文解不开的条目（换过 `AMSG_MASTER_KEY` 之前写的）也报 present。要分辨这种情况，还得 `GET` 一次看 `undecryptable`。
+- **`touchOlderThanMs` 是续期**：present 且 `updatedAt` 早于「现在 − touchOlderThanMs」的 key，根行和切片行的 `updated_at` 一起改成服务端当前时刻，value 不动，响应里回新的 `updatedAt`。配了 `clientStateTtl` 的命名空间靠它让还在用的条目不被清掉。续期那一刻正好撞上别的写入或删除的 key 报 missing，再传一次就好。不带这个参数是纯只读。
+- 续期改的 `updated_at` 也是 last-write-wins 比较的那一列：续期之后，带着更早 `updatedAt`（或小整数 `version`）的写入会被当成旧数据跳过。内容按哈希寻址、写进去就不再改的 key 不受影响；会改写的 key 别用它续期。
+- 校验规则与 `PUT /client-state` 一致：namespace ≤ 128 字符、key ≤ 256 字符、都不能带控制字符；任何一处不合格整个请求 400（`INVALID_STATE_NAMESPACE` / `INVALID_STATE_KEYS` / `TOO_MANY_STATE_KEYS` / `INVALID_STATE_KEY` / `INVALID_TOUCH_OLDER_THAN_MS`）。
+- 内置适配器里只有 D1 实现，其他适配器返回 `501 CLIENT_STATE_PRESENCE_NOT_SUPPORTED`。`GET /capabilities` 的 features 里有 `client-state-presence`。
+
 ## 清理云端数据：先对账，再按角色删
 
 整表全清（`DELETE /client-state` 不带参数、`DELETE /llm-credentials { all: true }`）之外，还有一组按名字来的口子，给「这个角色本地已经删了，云端那份也该走」这类收尾用。

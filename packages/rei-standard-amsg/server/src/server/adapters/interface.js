@@ -156,6 +156,15 @@
  *   调用方传的是「原命名空间 + 它的切片保留命名空间」两个：只删前者会把大值的切片
  *   行留成孤儿。返回删掉的行数合计。不实现 → `DELETE /client-state?namespace=` 返回
  *   501（不带 namespace 的整表全清仍走 clearClientState，不受影响）。
+ * @property {(userId: string, namespace: string, selector: { keys?: string[], keyPrefixes?: string[] }) => Promise<Array<{ key: string, updated_at: number, value_prefix?: string }>>} [getClientStateStamps]
+ *   （可选；单用户/D1）只取时间戳、不读 value 本体。`keys` 精确匹配，回 `value_prefix`
+ *   （value 前 64 个字符，够认出分块根行的 marker）；`keyPrefixes` 取每个前缀名下的全部
+ *   行，只回 key 与 updated_at。不实现 → `POST /client-state/presence` 返回 501。
+ * @property {(userId: string, targets: Array<{ namespace: string, key: string, updatedAt: number, chunkNamespace?: string, chunkKeyPrefix?: string }>, now: number) => Promise<boolean[]>} [touchClientState]
+ *   （可选；单用户/D1）续期：把 updated_at 仍等于 `updatedAt` 的根行改成 `now`；带
+ *   `chunkNamespace` 的，根行改到了才把 `chunkKeyPrefix` 名下同戳的切片行一起改。全部在
+ *   同一个事务里（根行与切片不同戳，读取会判这个 key 不存在）。返回 targets[i] 的根行是否
+ *   续上了。不实现 → 带 `touchOlderThanMs` 的 presence 请求返回 501。
  * @property {(targets: Array<{ namespace: string, updatedBefore: number }>) => Promise<number>} [cleanupClientState]
  *   （可选；单用户/D1）按命名空间清掉 `updated_at` 早于 `updatedBefore`（epoch 毫秒）
  *   的行，不限用户。runScheduledTick 每跳按附件默认保留期及宿主 `clientStateTtl` 调用；

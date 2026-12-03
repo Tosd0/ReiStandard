@@ -1322,6 +1322,97 @@ export class D1Adapter {
   }
 
   /**
+   * 只取时间戳、不读 value 本体的查询（`POST /client-state/presence` 用，判断
+   * 一批 key 在不在）。两种选法二选一：
+   *   - `keys`：精确匹配这几个 key，额外回 `value_prefix`（value 的前 64 个字符）。
+   *     分块根行的 marker 远短于 64 个字符，调用方够用它认出 marker；普通行的
+   *     前缀只是密文开头，不解密。
+   *   - `keyPrefixes`：每个前缀名下的全部行，只回 key 和 updated_at（取大值的
+   *     切片行用）。前缀走字典序范围，不用 LIKE，理由同 upsertClientState。
+   *
+   * keys 多时按 D1 单条语句 100 个绑定参数的上限切成几条 IN（见
+   * chunkForBoundParams）；前缀每个一条语句。多条语句放进一次 batch()，一个来回。
+   *
+   * @param {string} userId
+   * @param {string} namespace
+   * @param {{ keys?: string[], keyPrefixes?: string[] }} selector
+   * @returns {Promise<Array<{ key: string, updated_at: number, value_prefix?: string }>>}
+   */
+  async getClientStateStamps(userId, namespace, { keys, keyPrefixes } = {}) {
+    const statements = keys
+      ? this._prepareInClauseStatements(
+        (placeholders) => `SELECT key, updated_at, substr(value, 1, 64) AS value_prefix
+          FROM client_state
+          WHERE user_id = ? AND namespace = ? AND key IN (${placeholders})`,
+        [userId, namespace],
+        keys
+      )
+      : (keyPrefixes || []).map((prefix) => this._db.prepare(
+        `SELECT key, updated_at FROM client_state
+         WHERE user_id = ? AND namespace = ? AND key >= ? AND key < ?`
+      ).bind(userId, namespace, prefix, prefixRangeEnd(prefix)));
+    if (statements.length === 0) return [];
+    if (statements.length === 1) return (await statements[0].all()).results || [];
+    let results;
+    if (typeof this._db.batch === 'function') {
+      results = await this._db.batch(statements);
+    } else {
+      results = [];
+      for (const stmt of statements) results.push(await stmt.all());
+    }
+    return results.flatMap((res) => res.results || []);
+  }
+
+  /**
+   * 给还在用的条目续期：`updated_at` 改成 `now`，value 不动，TTL 清理
+   * （cleanupClientState）就不会按旧时间戳把它扫走。
+   *
+   * 每个 target 一条根行 UPDATE；带 `chunkNamespace` 的再跟一条，把
+   * `chunkKeyPrefix` 名下的切片行一起改。两条都带「updated_at 仍等于
+   * target.updatedAt」：查完到续期之间有并发写入的话，这个 target 不动，
+   * 新写入自己带着新时间戳。切片那条另加 `changes() > 0`（紧挨着的根行 UPDATE
+   * 改到了才动切片）：根行刚被删掉或改掉时，不给留下的孤儿切片续命。
+   *
+   * 根行和切片必须同戳，否则读取的完整性判据（lib/state-chunks.js 的
+   * completeChunkRows）会把这个 key 判成不存在，所以全部语句进同一次 batch()
+   * （D1 的 batch 是事务）。没有 batch() 的绑定退回顺序执行。
+   *
+   * @param {string} userId
+   * @param {Array<{ namespace: string, key: string, updatedAt: number, chunkNamespace?: string, chunkKeyPrefix?: string }>} targets
+   * @param {number} now - 服务端当前时刻（epoch 毫秒），续期后的新 updated_at
+   * @returns {Promise<boolean[]>} targets[i] 的根行是否续上了
+   */
+  async touchClientState(userId, targets, now) {
+    if (!Array.isArray(targets) || targets.length === 0) return [];
+    const ROOT_SQL =
+      `UPDATE client_state SET updated_at = ?
+       WHERE user_id = ? AND namespace = ? AND key = ? AND updated_at = ?`;
+    const CHUNKS_SQL =
+      `UPDATE client_state SET updated_at = ?
+       WHERE user_id = ? AND namespace = ? AND key >= ? AND key < ? AND updated_at = ?
+         AND changes() > 0`;
+    const statements = [];
+    const rootIndexes = [];
+    for (const t of targets) {
+      rootIndexes.push(statements.length);
+      statements.push(this._db.prepare(ROOT_SQL).bind(now, userId, t.namespace, t.key, t.updatedAt));
+      if (t.chunkNamespace !== undefined) {
+        statements.push(this._db.prepare(CHUNKS_SQL).bind(
+          now, userId, t.chunkNamespace, t.chunkKeyPrefix, prefixRangeEnd(t.chunkKeyPrefix), t.updatedAt
+        ));
+      }
+    }
+    let results;
+    if (typeof this._db.batch === 'function') {
+      results = await this._db.batch(statements);
+    } else {
+      results = [];
+      for (const stmt of statements) results.push(await stmt.run());
+    }
+    return rootIndexes.map((i) => (results[i].meta.changes || 0) > 0);
+  }
+
+  /**
    * 例行清理：把指定命名空间下太久没更新的条目删掉（run-tick 每跳顺手调，
    * 附件默认保留 30 天，宿主 `clientStateTtl` 可覆盖或配置其他命名空间）。
    *

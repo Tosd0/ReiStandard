@@ -99,6 +99,29 @@ export function splitStateValue(value) {
 }
 
 /**
+ * 分块根行的切片是否齐全：0..count-1 每片都在，且 updated_at 与根行一致
+ * （同一次写入的印记）。齐全返回按序号排好的切片行，否则返回 null。
+ *
+ * 读取（resolveClientStateEntries）与「在不在」查询（client-state-store.js 的
+ * queryClientStatePresence）共用这一把尺子：查询报「在」的 key，读一定读得出来。
+ *
+ * @template {{ updated_at: number }} T
+ * @param {{ key: string, updated_at: number }} root
+ * @param {number} count - parseChunkedRootCount 解出来的块数
+ * @param {Map<string, T>} chunkMap - 切片存储 key → 切片行
+ * @returns {T[] | null}
+ */
+export function completeChunkRows(root, count, chunkMap) {
+  const chunkRows = [];
+  for (let i = 0; i < count; i++) {
+    const chunk = chunkMap.get(chunkKeyFor(root.key, i));
+    if (!chunk || chunk.updated_at !== root.updated_at) return null;
+    chunkRows.push(chunk);
+  }
+  return chunkRows;
+}
+
+/**
  * 把一个 namespace 的存储行解析成逻辑条目（GET /client-state 与 readState
  * 共用）。普通行解密直读；分块根行按 marker 拼回。切片行查询是惰性的：
  * 整个 namespace 没有分块根行时一次都不发。
@@ -128,14 +151,8 @@ export async function resolveClientStateEntries(rows, fetchChunkRows, decryptVal
     const count = parseChunkedRootCount(row.value);
     let valueSources = [row.value];
     if (count !== null) {
-      const map = await loadChunks();
-      const chunkRows = [];
-      for (let i = 0; i < count; i++) {
-        const chunk = map.get(chunkKeyFor(row.key, i));
-        if (!chunk || chunk.updated_at !== row.updated_at) break;
-        chunkRows.push(chunk);
-      }
-      if (chunkRows.length !== count) continue; // 写到一半断了 → 该 key 视为不存在
+      const chunkRows = completeChunkRows(row, count, await loadChunks());
+      if (chunkRows === null) continue; // 写到一半断了 → 该 key 视为不存在
       valueSources = chunkRows.map((chunk) => chunk.value);
     }
 
