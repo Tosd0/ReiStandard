@@ -17,6 +17,8 @@ import {
   chunkKeyPrefixFor,
   buildChunkedRootValue,
   splitStateValue,
+  parseChunkedRootCount,
+  completeChunkRows,
 } from './state-chunks.js';
 
 const utf8 = new TextEncoder();
@@ -247,4 +249,74 @@ export async function writeClientStateEntries({ db, userId, userKey, entries, no
     }
   }
   return { upserted, skipped, deleted, skippedEntries, ...(unknown > 0 ? { unknown } : {}) };
+}
+
+/**
+ * 一批 key 在不在，可选顺手续期（`POST /client-state/presence`）。
+ *
+ * 「在」= 之后 GET / readState 这个 key 读得出完整值：根行在；根行是分块
+ * marker 的，切片还要齐全且与根行同戳（lib/state-chunks.js 的
+ * completeChunkRows，和读取同一把尺子）。不满足的一律算不在。
+ *
+ * 全程不解密：根行只取 key / updated_at / value 前缀（认 marker 用），切片行只
+ * 取 key / updated_at。代价是密文解不开的条目（换过主密钥前写的）照样报「在」。
+ *
+ * `touchBefore` 给了的话，「在」且 `updated_at < touchBefore` 的 key 续期：根行
+ * 和全部切片行的 updated_at 一起改成 `now`（适配器 touchClientState，一次事务、
+ * 带「时间戳没变过」条件）。续期时条件没对上的 key（刚被并发改掉或删掉）
+ * 不知道现在还在不在，保守地报不在——调用方多传一次，好过引用一个已经没了的 key。
+ *
+ * @param {Object} args
+ * @param {{ getClientStateStamps: Function, touchClientState?: Function }} args.db
+ * @param {string} args.userId
+ * @param {string} args.namespace
+ * @param {string[]} args.keys - 已去重、已校验
+ * @param {number} [args.touchBefore] - epoch 毫秒；不给 = 纯只读
+ * @param {number} args.now - 服务端当前时刻（epoch 毫秒），续期后的新时间戳
+ * @returns {Promise<{ present: Array<{ key: string, updatedAt: number }>, missing: string[] }>}
+ */
+export async function queryClientStatePresence({ db, userId, namespace, keys, touchBefore, now }) {
+  const roots = await db.getClientStateStamps(userId, namespace, { keys });
+  const chunkCounts = new Map();
+  for (const root of roots) {
+    const count = parseChunkedRootCount(root.value_prefix);
+    if (count !== null) chunkCounts.set(root.key, count);
+  }
+  const chunkNamespace = chunkNamespaceFor(namespace);
+  const chunkRows = chunkCounts.size === 0
+    ? []
+    : await db.getClientStateStamps(userId, chunkNamespace, {
+      keyPrefixes: [...chunkCounts.keys()].map(chunkKeyPrefixFor),
+    });
+  const chunkMap = new Map(chunkRows.map((row) => [row.key, row]));
+
+  /** key → 当前 updated_at；不在的 key 不进来。 */
+  const stamps = new Map();
+  for (const root of roots) {
+    const count = chunkCounts.get(root.key);
+    if (count === undefined || completeChunkRows(root, count, chunkMap) !== null) {
+      stamps.set(root.key, root.updated_at);
+    }
+  }
+
+  if (touchBefore !== undefined) {
+    const targets = [...stamps]
+      .filter(([, updatedAt]) => updatedAt < touchBefore)
+      .map(([key, updatedAt]) => (chunkCounts.has(key)
+        ? { namespace, key, updatedAt, chunkNamespace, chunkKeyPrefix: chunkKeyPrefixFor(key) }
+        : { namespace, key, updatedAt }));
+    const touched = await db.touchClientState(userId, targets, now);
+    targets.forEach((target, i) => {
+      if (touched[i]) stamps.set(target.key, now);
+      else stamps.delete(target.key);
+    });
+  }
+
+  const present = [];
+  const missing = [];
+  for (const key of keys) {
+    if (stamps.has(key)) present.push({ key, updatedAt: stamps.get(key) });
+    else missing.push(key);
+  }
+  return { present, missing };
 }

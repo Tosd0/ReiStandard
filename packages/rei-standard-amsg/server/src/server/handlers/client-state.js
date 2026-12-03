@@ -24,6 +24,8 @@
  *   DELETE /client-state                 wipe every entry of this user
  *   DELETE /client-state?namespace=<ns>  只清这一个命名空间（连它的大值切片行一起），
  *                                        返回 data.deleted = 删掉的行数
+ *   POST   /client-state/presence        一批 key 在不在（不读 value、不解密），可选给
+ *                                        够旧的顺手续期；见 createClientStatePresenceHandler
  *
  * 「云端有哪些命名空间」是另一个端点：`GET /client-state/namespaces`
  * （见 handlers/client-state-namespaces.js）。
@@ -57,6 +59,7 @@ import {
   MAX_KEY_CHARS,
   stateValueBytes,
   writeClientStateEntries,
+  queryClientStatePresence,
 } from '../lib/client-state-store.js';
 import { validOwner, validOwnerGeneration } from '../lib/cloud-data-guard.js';
 import { STORED_DATA_UNDECRYPTABLE_CODE } from '../lib/errors.js';
@@ -82,22 +85,27 @@ function rejectEntry(entry, index, code, message, extra) {
   return rejection;
 }
 
+// namespace / key 的形状规则（PUT 与 presence 共用）：null = 合法，否则返回原因。
+function stateNameProblem(value, maxChars) {
+  if (typeof value !== 'string' || !value.trim() || value.length > maxChars) {
+    return `必须是 1-${maxChars} 字符的字符串`;
+  }
+  if (INTERNAL_STATE_CHAR_RE.test(value)) return '不能包含控制字符（\\u0000-\\u001f 为库内部保留）';
+  return null;
+}
+
 // 逐条校验：返回 null（合法）或拒绝对象（进 data.rejected，只拒这一条）。
 function validateEntry(entry, index, maxValueBytes) {
   if (!isPlainObject(entry)) {
     return rejectEntry(entry, index, 'INVALID_STATE_ENTRY', `entries[${index}] 必须是对象`);
   }
-  if (typeof entry.namespace !== 'string' || !entry.namespace.trim() || entry.namespace.length > MAX_NAMESPACE_CHARS) {
-    return rejectEntry(entry, index, 'INVALID_STATE_NAMESPACE', `entries[${index}].namespace 必须是 1-${MAX_NAMESPACE_CHARS} 字符的字符串`);
+  const namespaceProblem = stateNameProblem(entry.namespace, MAX_NAMESPACE_CHARS);
+  if (namespaceProblem) {
+    return rejectEntry(entry, index, 'INVALID_STATE_NAMESPACE', `entries[${index}].namespace ${namespaceProblem}`);
   }
-  if (INTERNAL_STATE_CHAR_RE.test(entry.namespace)) {
-    return rejectEntry(entry, index, 'INVALID_STATE_NAMESPACE', `entries[${index}].namespace 不能包含控制字符（\\u0000-\\u001f 为库内部保留）`);
-  }
-  if (typeof entry.key !== 'string' || !entry.key.trim() || entry.key.length > MAX_KEY_CHARS) {
-    return rejectEntry(entry, index, 'INVALID_STATE_KEY', `entries[${index}].key 必须是 1-${MAX_KEY_CHARS} 字符的字符串`);
-  }
-  if (INTERNAL_STATE_CHAR_RE.test(entry.key)) {
-    return rejectEntry(entry, index, 'INVALID_STATE_KEY', `entries[${index}].key 不能包含控制字符（\\u0000-\\u001f 为库内部保留）`);
+  const keyProblem = stateNameProblem(entry.key, MAX_KEY_CHARS);
+  if (keyProblem) {
+    return rejectEntry(entry, index, 'INVALID_STATE_KEY', `entries[${index}].key ${keyProblem}`);
   }
   // value 两种形态：字符串 = 覆盖写；null = 删掉这个 key（与 hook 侧 ctx.writeState
   // 同一个语义，落库共用 lib/client-state-store.js）。别的类型一律拒。null 没有
@@ -133,36 +141,49 @@ function validateEntry(entry, index, maxValueBytes) {
   return null;
 }
 
+/**
+ * 带加密请求体的端点共用的前置步骤：鉴权（resolveTenant）、X-User-Id、加密头，
+ * 再把信封解开成 JSON 对象。
+ *
+ * @returns {Promise<{ error: { status: number, body: Object } } | { db: Object, userId: string, userKey: CryptoKey|string, payload: Object }>}
+ */
+async function openEncryptedRequest(ctx, headers, body) {
+  const tenantResult = await ctx.tenantManager.resolveTenant(headers);
+  if (!tenantResult.ok) return { error: tenantResult.error };
+  const { db, masterKey } = tenantResult.context;
+
+  if (getHeader(headers, 'x-payload-encrypted') !== 'true') {
+    return { error: err(400, 'ENCRYPTION_REQUIRED', '请求体必须加密') };
+  }
+  const gate = requireUserId(headers);
+  if (gate.error) return { error: gate.error };
+  const { userId } = gate;
+  if (getHeader(headers, 'x-encryption-version') !== '1') {
+    return { error: err(400, 'UNSUPPORTED_ENCRYPTION_VERSION', '加密版本不支持') };
+  }
+
+  const parsedBody = parseEncryptedBody(body);
+  if (!parsedBody.ok) return { error: { status: 400, body: { success: false, error: parsedBody.error } } };
+
+  const userKey = await deriveUserEncryptionKey(userId, masterKey);
+  let payload;
+  try {
+    payload = await decryptPayload(parsedBody.data, userKey);
+  } catch (error) {
+    if (error instanceof SyntaxError) {
+      return { error: err(400, 'INVALID_PAYLOAD_FORMAT', '解密后的数据不是有效 JSON') };
+    }
+    return { error: err(400, 'DECRYPTION_FAILED', '请求体解密失败') };
+  }
+  if (!isPlainObject(payload)) return { error: err(400, 'INVALID_PAYLOAD_FORMAT', '解密后的数据必须是 JSON 对象') };
+  return { db, userId, userKey, payload };
+}
+
 export function createClientStateHandler(ctx) {
   async function PUT(headers, body) {
-    const tenantResult = await ctx.tenantManager.resolveTenant(headers);
-    if (!tenantResult.ok) return tenantResult.error;
-    const { db, masterKey } = tenantResult.context;
-
-    if (getHeader(headers, 'x-payload-encrypted') !== 'true') {
-      return err(400, 'ENCRYPTION_REQUIRED', '请求体必须加密');
-    }
-    const gate = requireUserId(headers);
-    if (gate.error) return gate.error;
-    const { userId } = gate;
-    if (getHeader(headers, 'x-encryption-version') !== '1') {
-      return err(400, 'UNSUPPORTED_ENCRYPTION_VERSION', '加密版本不支持');
-    }
-
-    const parsedBody = parseEncryptedBody(body);
-    if (!parsedBody.ok) return { status: 400, body: { success: false, error: parsedBody.error } };
-
-    const userKey = await deriveUserEncryptionKey(userId, masterKey);
-    let payload;
-    try {
-      payload = await decryptPayload(parsedBody.data, userKey);
-    } catch (error) {
-      if (error instanceof SyntaxError) {
-        return err(400, 'INVALID_PAYLOAD_FORMAT', '解密后的数据不是有效 JSON');
-      }
-      return err(400, 'DECRYPTION_FAILED', '请求体解密失败');
-    }
-    if (!isPlainObject(payload)) return err(400, 'INVALID_PAYLOAD_FORMAT', '解密后的数据必须是 JSON 对象');
+    const opened = await openEncryptedRequest(ctx, headers, body);
+    if (opened.error) return opened.error;
+    const { db, userId, userKey, payload } = opened;
 
     const entries = payload.entries;
     if (!Array.isArray(entries) || entries.length === 0) {
@@ -294,4 +315,69 @@ export function createClientStateHandler(ctx) {
   }
 
   return { PUT, GET, DELETE };
+}
+
+/**
+ * POST /client-state/presence：一批 key 在不在，可选顺手续期。
+ *
+ * 给「按内容哈希存、只传云端没有的」这类用法：先问一句哪些 key 已经在了，不用
+ * 把几 MB 的 value 读回来解密。鉴权与加密头和 PUT 完全一致，请求体（解密后）：
+ *
+ *   { namespace: string, keys: string[], touchOlderThanMs?: number }
+ *
+ * 响应是明文（只有 key 和时间戳）：
+ *
+ *   { success: true, data: { present: [{ key, updatedAt }], missing: [key, ...] } }
+ *
+ *   - present = 之后 GET 这个 key 读得出完整值（大值切片齐全且同戳）。不解密，
+ *     所以密文解不开的条目也报 present。
+ *   - keys 重复的按第一次出现去重，结果按去重后的顺序排。
+ *   - touchOlderThanMs（正整数毫秒）：present 且 updatedAt 早于「现在 - 它」的
+ *     key 续期，根行和切片行的 updated_at 一起改成服务端当前时刻，响应里回新值；
+ *     clientStateTtl 的清理就不会把还在用的条目扫走。续期时撞上并发改写或删除的
+ *     key 报 missing。不带这个参数是纯只读。
+ */
+export function createClientStatePresenceHandler(ctx) {
+  async function POST(headers, body) {
+    const opened = await openEncryptedRequest(ctx, headers, body);
+    if (opened.error) return opened.error;
+    const { db, userId, payload } = opened;
+
+    const namespaceProblem = stateNameProblem(payload.namespace, MAX_NAMESPACE_CHARS);
+    if (namespaceProblem) return err(400, 'INVALID_STATE_NAMESPACE', `namespace ${namespaceProblem}`);
+    const keys = payload.keys;
+    if (!Array.isArray(keys) || keys.length === 0) {
+      return err(400, 'INVALID_STATE_KEYS', 'keys 必须是非空数组');
+    }
+    if (keys.length > MAX_STATE_ENTRIES_PER_BATCH) {
+      return err(400, 'TOO_MANY_STATE_KEYS', `单次最多 ${MAX_STATE_ENTRIES_PER_BATCH} 个 key`, { count: keys.length });
+    }
+    for (let i = 0; i < keys.length; i++) {
+      const keyProblem = stateNameProblem(keys[i], MAX_KEY_CHARS);
+      if (keyProblem) return err(400, 'INVALID_STATE_KEY', `keys[${i}] ${keyProblem}`, { index: i });
+    }
+    // null 与缺省同义，和 PUT 的 ownerGeneration 一个口径。
+    const touchOlderThanMs = payload.touchOlderThanMs ?? undefined;
+    if (touchOlderThanMs !== undefined && (!Number.isSafeInteger(touchOlderThanMs) || touchOlderThanMs <= 0)) {
+      return err(400, 'INVALID_TOUCH_OLDER_THAN_MS', 'touchOlderThanMs 必须是正整数（毫秒）');
+    }
+
+    if (typeof db.getClientStateStamps !== 'function'
+      || (touchOlderThanMs !== undefined && typeof db.touchClientState !== 'function')) {
+      return err(501, 'CLIENT_STATE_PRESENCE_NOT_SUPPORTED', '当前数据库适配器不支持 client_state 存在性查询');
+    }
+
+    const now = Date.now();
+    const data = await queryClientStatePresence({
+      db,
+      userId,
+      namespace: payload.namespace,
+      keys: [...new Set(keys)],
+      touchBefore: touchOlderThanMs === undefined ? undefined : now - touchOlderThanMs,
+      now,
+    });
+    return { status: 200, body: { success: true, data } };
+  }
+
+  return { POST };
 }

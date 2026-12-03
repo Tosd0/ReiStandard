@@ -23,6 +23,7 @@
  *                             折算进原命名空间，不单独列）
  *   DELETE /client-state    → wipe this user's client state
  *   DELETE /client-state?namespace=<ns> → 只清这一个命名空间（连它的大值切片行一起）
+ *   POST /client-state/presence → 一批 key 在不在（不读 value），可选给够旧的续期
  *   PUT    /push-subscription → 登记 / 覆盖这个用户的 Web Push 订阅
  *   GET    /push-subscription → { exists, updatedAt, endpoint }
  *   DELETE /push-subscription → 删掉这个用户的订阅
@@ -36,7 +37,7 @@
  * 路由是 `endsWith` 匹配、不是精确相等（外面再包一层前缀挂载的宿主也能路由到），
  * 所以新加路径不能是任何一条既有路径的尾缀，否则先判到的那条会把它吃掉——
  * `/messages` 与 `/message` 就是靠「复数末尾是 s」才互不吃单的。
- * `/client-state/namespaces` 不以 `/client-state` 结尾，`DELETE /outbox` 与
+ * `/client-state/namespaces`、`/client-state/presence` 不以 `/client-state` 结尾，`DELETE /outbox` 与
  * `POST /outbox/ack` 方法不同，两条都不会误撞。
  *
  * CORS is opt-in: pass `cors: { origin }` in the config (a fixed origin, '*', or
@@ -482,6 +483,8 @@ export function createSingleUserCloudflareWorker(buildConfig, options = {}) {
         result = await server.handlers.clientStateNamespaces.GET(url, headers);
       } else if (method === 'GET' && pathname.endsWith('/client-state')) {
         result = await server.handlers.clientState.GET(url, headers);
+      } else if (method === 'POST' && pathname.endsWith('/client-state/presence')) {
+        result = await server.handlers.clientStatePresence.POST(headers, body);
       } else if (method === 'DELETE' && pathname.endsWith('/client-state')) {
         // 带 ?namespace= 只清那一个命名空间，不带仍是整表全清（见 handlers/client-state.js）。
         result = await server.handlers.clientState.DELETE(url, headers);

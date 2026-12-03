@@ -1,8 +1,10 @@
-import {test} from 'node:test';
+import {test, describe} from 'node:test';
 import assert from 'node:assert/strict';
 import {createD1Adapter} from '../src/server/adapters/d1.js';
 import {createTestD1} from './helpers/sqlite-d1.mjs';
-import {encryptForStorage} from '../src/server/lib/encryption.js';
+import {encryptForStorage, decryptFromStorage, deriveUserEncryptionKey} from '../src/server/lib/encryption.js';
+import {createCloudGuardedAdapter} from '../src/server/lib/cloud-data-guard.js';
+import {writeClientStateEntries} from '../src/server/lib/client-state-store.js';
 import * as inventory from '../src/server/lib/cloud-data-inventory.js';
 const key='ab'.repeat(32);
 async function fresh(){const raw=createTestD1();const db=createD1Adapter(raw);await db.initSchema();return {db,raw};}
@@ -203,4 +205,84 @@ test('large state and outbox rows without stored metadata still lazy-load and de
  assert.equal(stateEntry.resource.kind,'instant-input');
  assert.equal(outboxEntry.resource.owner.id,'lazy-outbox');
  assert.equal(outboxEntry.resource.kind,'outbox-kind');
+});
+
+// ── 已存元数据「明确没有归属」：{ owner: null, kind } 也算完整 ─────────────────
+// 宿主的 resolveOwner 对共享资源（比如按内容哈希存的聊天图片）返回 { owner: null, kind }。
+// 这份分类写入时已经存下来了，清点时不该再为它取切片、整份解密、重判一遍。
+describe('inventory: stored { owner: null, kind } metadata', () => {
+ const MASTER_KEY='c'.repeat(64);
+ const USER='u';
+ const BIG='x'.repeat(200*1024+1); // 刚过分块阈值 → 2 片，切片在清点行里 value 为 null
+ async function writeWithResolver(resolveOwner,entries){
+  const {db,raw}=await fresh();
+  const userKey=await deriveUserEncryptionKey(USER,MASTER_KEY);
+  const guarded=createCloudGuardedAdapter(db,{masterKey:MASTER_KEY,resolveOwner});
+  await writeClientStateEntries({db:guarded,userId:USER,userKey,entries});
+  return {db,raw,userKey};
+ }
+ function spyGetClientState(db){
+  const calls=[];
+  const orig=db.getClientState.bind(db);
+  db.getClientState=(...args)=>{calls.push(args);return orig(...args);};
+  return calls;
+ }
+
+ test('无归属但有 kind 的分块大值：写入时存的是 owner: null；清点不取切片、不调 resolveOwner', async()=>{
+  const {db,raw,userKey}=await writeWithResolver(
+   ({namespace})=>namespace==='blobs'?{owner:null,kind:'chat-blob'}:null,
+   [{namespace:'blobs',key:'sha-1',value:BIG,updatedAt:100}]
+  );
+  const stored=JSON.parse(await decryptFromStorage(await db.getCloudResourceMetadata(USER,JSON.stringify(['state','blobs','sha-1'])),userKey));
+  assert.ok(Object.hasOwn(stored,'owner')); assert.equal(stored.owner,null); assert.equal(stored.kind,'chat-blob');
+
+  const calls=spyGetClientState(db);
+  let resolverCalls=0;
+  const built=await inventory.buildCloudDataInventory({db,userId:USER,userKey,resolveOwner:()=>{resolverCalls++;return {owner:{type:'character',id:'wrong'},kind:'wrong'};}});
+  assert.equal(resolverCalls,0);
+  assert.equal(calls.length,0,'不再为它取切片');
+  assert.equal(built.complete,true);
+  const entry=built.entries.find(e=>e.resource.type==='state');
+  assert.equal(entry.resource.owner,null);
+  assert.equal(entry.resource.kind,'chat-blob');
+  assert.equal(entry.resource.status,null);
+  assert.equal(entry.locator.rows.length,3);
+  const {bytes}=raw._raw.prepare('SELECT SUM(LENGTH(CAST(value AS BLOB))) AS bytes FROM client_state').get();
+  assert.equal(entry.resource.byteSize,bytes);
+ });
+
+ test('kind 为空的条目照旧：取切片、解密，把明文交给 resolveOwner', async()=>{
+  const {db,userKey}=await writeWithResolver(()=>({owner:null,kind:null}),[{namespace:'blobs',key:'sha-2',value:BIG,updatedAt:100}]);
+  const calls=spyGetClientState(db);
+  const seen=[];
+  const built=await inventory.buildCloudDataInventory({db,userId:USER,userKey,resolveOwner:(input)=>{seen.push(input);return {owner:null,kind:'late'};}});
+  assert.equal(seen.length,1);
+  assert.equal(seen[0].value,BIG);
+  assert.ok(calls.length>=1,'取过切片');
+  assert.equal(built.entries[0].resource.kind,'late');
+ });
+
+ test('owner 缺键或形状不合法的元数据仍算不完整，照旧调 resolveOwner', async()=>{
+  for (const meta of [{kind:'k'},{owner:{type:'',id:'x'},kind:'k'},{owner:'x',kind:'k'}]) {
+   const {db}=await fresh();
+   await db.upsertClientState(USER,[{namespace:'n',key:'k',value:await encrypt('v'),updatedAt:1,encryptedCloudMetadata:await encrypt(JSON.stringify(meta))}]);
+   let resolverCalls=0;
+   await inventory.buildCloudDataInventory({db,userId:USER,userKey:key,resolveOwner:()=>{resolverCalls++;return null;}});
+   assert.equal(resolverCalls,1,JSON.stringify(meta));
+  }
+ });
+
+ test('元数据完整但密文形状损坏的仍标 unreadable（单行大值与分块切片）', async()=>{
+  const {db}=await fresh();
+  const meta=await encrypt(JSON.stringify({owner:null,kind:'chat-blob'}));
+  await db.upsertClientState(USER,[
+   {namespace:'blobs',key:'bad-row',value:'g'.repeat(2000),updatedAt:1,encryptedCloudMetadata:meta},
+   {namespace:'blobs',key:'bad-chunk',value:'\u001famsg-chunked\u001fv1\u001f2',updatedAt:1,encryptedCloudMetadata:meta},
+   {namespace:'\u001famsg-chunks\u001fblobs',key:'bad-chunk\u001f0',value:await encrypt('a'.repeat(2000)),updatedAt:1},
+   {namespace:'\u001famsg-chunks\u001fblobs',key:'bad-chunk\u001f1',value:'not ciphertext '.repeat(100),updatedAt:1},
+  ]);
+  const built=await inventory.buildCloudDataInventory({db,userId:USER,userKey:key,resolveOwner:()=>null});
+  const status=Object.fromEntries(built.entries.map(e=>[e.resource.label,e.resource.status]));
+  assert.deepEqual(status,{'blobs/bad-row':'unreadable','blobs/bad-chunk':'unreadable'});
+ });
 });

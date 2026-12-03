@@ -533,7 +533,7 @@ hook 在 `pushPayloads` 里自己写了这几个字段的话会被库覆盖：�
 
 | ctx 上的口子 | 干什么 |
 |---|---|
-| `readState(ns, { key }?)` / `writeState(ns, entries)` | 读写 `client_state`，按 key 读取时只返回零至一条完整值 |
+| `readState(ns, { key }?)` / `readState(ns, { keys })` / `writeState(ns, entries)` | 读写 `client_state`，按 key 读取时只返回零至一条完整值；`keys` 一次读多个 key（≤ 200 个），只返回存在的那些 |
 | `storeAttachment(value, options?)` | 保存本次触发的附件，返回可放进结果里的完整引用 |
 | `listTasks(options?)` | 分页读取当前用户名下的实际任务，默认带 metadata |
 | `emitResult(payload)` | 给客户端送一条**不是聊天内容**的结果（落收件箱 + 推送） |
@@ -571,7 +571,9 @@ async onBeforeFire(ctx) {
 }
 ```
 
-宿主负责校验引用、控制输入是否可修改，以及设置所有者和保留时间。`readState(ns, { key })` 返回零至一条已解密、已拼好分块的记录；`readState(ns)` 读取整个命名空间。D1 按索引选根行，只读取它的分块范围。旧自定义适配器忽略选择参数时仍会过滤返回结果，但底层可能读取整个命名空间；实现 `getClientState(userId, namespace, { key?, keyPrefix? })` 才能获得同样的读取范围。
+宿主负责校验引用、控制输入是否可修改，以及设置所有者和保留时间。`readState(ns, { key })` 返回零至一条已解密、已拼好分块的记录；`readState(ns)` 读取整个命名空间。D1 按索引选根行，只读取它的分块范围。旧自定义适配器忽略选择参数时仍会过滤返回结果，但底层可能读取整个命名空间；实现 `getClientState(userId, namespace, { key?, keyPrefix?, keys?, keyPrefixes? })` 才能获得同样的读取范围。
+
+要读十几二十个 key 时用 `readState(ns, { keys })`，别逐个 `{ key }` 地读：逐个读每个 key 要查两次库，Cloudflare 免费套餐每次 Worker 调用最多 50 次 D1 查询，很快就撞上限。`keys` 不管多少个都只查两次（根行一次、分块切片一次，没有分块值时只查一次）；不存在或分块不齐的 key 不出现在结果里。`key` 和 `keys` 不能同时传。`GET /capabilities` 的 features 里有 `read-state-keys`。
 
 自定义加密受理路由可从包根或 `@rei-standard/amsg-server/cloudflare` 导入 `deriveUserEncryptionKey`、`decryptPayload`、`encryptPayload`。Cloudflare 子路径使用 Web Crypto，不需要导入私有文件或 Node 依赖。
 
@@ -902,6 +904,33 @@ clientStateTtl: {
 反过来，`updated_at` 大幅领先真实时间的行（设备时钟跑偏时同步上来的）要等真实时间追过去才轮得到清理。这种行不会卡住写入——条件写认得出它来自未来，照样覆盖。
 
 `GET /capabilities` 的 features 里有 `client-state-ttl`。
+
+## 查询 key 在不在（`POST /client-state/presence`）
+
+按内容哈希当 key 存东西（比如聊天里的图片）时，每次上传前先问一句云端已经有哪些，只传没有的。这个端点只看 key 和时间戳，不把 value 读回来、也不解密，几 MB 的条目问一次也很便宜。
+
+鉴权和加密头与 `PUT /client-state` 一样（`X-User-Id`、`X-Payload-Encrypted: true`、`X-Encryption-Version: 1`，请求体是加密信封）。解密后的请求体：
+
+```js
+{
+  namespace: 'chat_images',
+  keys: ['<sha256>', '<sha256>'],   // 1-200 个，重复的自动去重
+  touchOlderThanMs: 7 * 86400000,   // 可选：顺手给够旧的条目续期
+}
+```
+
+响应是明文：
+
+```js
+{ success: true, data: { present: [{ key, updatedAt }], missing: [key, ...] } }
+```
+
+- **present 的意思是「现在去 `GET /client-state` 读得出完整值」**。大值分块存储的条目，切片要齐全且和根行是同一次写入；切片缺了（比如 TTL 清理清到一半）就算 missing，跟读取的判据一致。
+- **不解密**，所以密文解不开的条目（换过 `AMSG_MASTER_KEY` 之前写的）也报 present。要分辨这种情况，还得 `GET` 一次看 `undecryptable`。
+- **`touchOlderThanMs` 是续期**：present 且 `updatedAt` 早于「现在 − touchOlderThanMs」的 key，根行和切片行的 `updated_at` 一起改成服务端当前时刻，value 不动，响应里回新的 `updatedAt`。配了 `clientStateTtl` 的命名空间靠它让还在用的条目不被清掉。续期那一刻正好撞上别的写入或删除的 key 报 missing，再传一次就好。不带这个参数是纯只读。
+- 续期改的 `updated_at` 也是 last-write-wins 比较的那一列：续期之后，带着更早 `updatedAt`（或小整数 `version`）的写入会被当成旧数据跳过。内容按哈希寻址、写进去就不再改的 key 不受影响；会改写的 key 别用它续期。
+- 校验规则与 `PUT /client-state` 一致：namespace ≤ 128 字符、key ≤ 256 字符、都不能带控制字符；任何一处不合格整个请求 400（`INVALID_STATE_NAMESPACE` / `INVALID_STATE_KEYS` / `TOO_MANY_STATE_KEYS` / `INVALID_STATE_KEY` / `INVALID_TOUCH_OLDER_THAN_MS`）。
+- 内置适配器里只有 D1 实现，其他适配器返回 `501 CLIENT_STATE_PRESENCE_NOT_SUPPORTED`。`GET /capabilities` 的 features 里有 `client-state-presence`。
 
 ## 清理云端数据：先对账，再按角色删
 

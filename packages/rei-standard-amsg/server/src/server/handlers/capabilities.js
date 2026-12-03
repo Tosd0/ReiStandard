@@ -109,6 +109,10 @@ export const SERVER_FEATURES = Object.freeze([
   // DELETE /client-state?namespace=<ns>：只清这一个命名空间（连它的切片行一起）。
   // 不带参数仍是整表全清。
   'client-state-delete-namespace',
+  // POST /client-state/presence：一批 key 在不在（不读 value、不解密），可选给够旧的续期。
+  'client-state-presence',
+  // hook 的 readState(ns, { keys })：一次读多个 key，库里查询次数是常数（根行一次、切片一次）。
+  'read-state-keys',
   // DELETE /llm-credentials 认 credIdPrefix：按 cred_id 前缀删（`char:<charId>/`
   // 一把清掉一个角色名下的几行）。
   'llm-credentials-delete-prefix',
