@@ -11,6 +11,7 @@
     "@rei-standard/blob-store": "0.1.0"
   },
   "changesets": [
+    "amsg-byte-encoding-perf",
     "amsg-client-non-json-response",
     "amsg-instant-body-limit",
     "amsg-llm-timeout-600s",
