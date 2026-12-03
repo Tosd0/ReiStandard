@@ -111,6 +111,9 @@ export const SERVER_FEATURES = Object.freeze([
   'client-state-delete-namespace',
   // POST /client-state/presence：一批 key 在不在（不读 value、不解密），可选给够旧的续期。
   'client-state-presence',
+  // config 的 clientStateQuota：按命名空间限制存储字节，PUT 写完超限就淘汰最久没用
+  // 的条目（data.evicted）；这批自己就超限的写入以 STATE_QUOTA_EXCEEDED 拒掉。
+  'client-state-quota',
   // hook 的 readState(ns, { keys })：一次读多个 key，库里查询次数是常数（根行一次、切片一次）。
   'read-state-keys',
   // DELETE /llm-credentials 认 credIdPrefix：按 cred_id 前缀删（`char:<charId>/`

@@ -169,6 +169,14 @@
  *   `chunkNamespace` 的，根行改到了才把 `chunkKeyPrefix` 名下同戳的切片行一起改。全部在
  *   同一个事务里（根行与切片不同戳，读取会判这个 key 不存在）。返回 targets[i] 的根行是否
  *   续上了。不实现 → 带 `touchOlderThanMs` 的 presence 请求返回 501。
+ * @property {(userId: string, targets: Array<{ namespace: string, chunkNamespace: string }>) => Promise<Array<Array<{ key: string, updatedAt: number, storedBytes: number }>>>} [getClientStateUsage]
+ *   （可选；单用户/D1）每个命名空间的根行各占多少存储字节（根行 value + 它名下切片行 value
+ *   的字节数），按 updated_at、key 升序，结果与 targets 一一对应。不读 value 本体；查询次数
+ *   不随 targets 和行数增长。和 evictClientState 一起实现才能守 `clientStateQuota`，缺一个
+ *   配额就不生效（告警一次）。
+ * @property {(userId: string, victims: Array<{ namespace: string, key: string, updatedAt: number, chunkNamespace: string, chunkKeyPrefix: string }>) => Promise<number>} [evictClientState]
+ *   （可选；单用户/D1）在同一个事务里整条删掉这些条目：根行 updated_at 仍等于 `updatedAt`
+ *   才删，删了根行才删 `chunkKeyPrefix` 名下的切片行。返回删掉的根行数。
  * @property {(targets: Array<{ namespace: string, updatedBefore: number }>) => Promise<number>} [cleanupClientState]
  *   （可选；单用户/D1）按命名空间清掉 `updated_at` 早于 `updatedBefore`（epoch 毫秒）
  *   的行，不限用户。runScheduledTick 每跳按附件默认保留期及宿主 `clientStateTtl` 调用；
