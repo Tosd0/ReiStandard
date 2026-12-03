@@ -82,10 +82,24 @@ function isValidStorageCiphertext(fullText, prefix, suffix, byteSize) {
   return false;
 }
 
+/**
+ * 已存元数据够不够用：够用就不必为了问 resolveOwner 去解密资源本体。
+ *
+ * 「够用」= 写入时宿主已经给它分过类：`kind` 是非空字符串，且 `owner` 要么是
+ * 合法归属，要么明确为 `null`。宿主的 resolveOwner 对共享 / 全局资源返回
+ * `{ owner: null, kind }`，写入路径（cloud-data-guard.js 的 metadataFor）把它
+ * 原样存成 `"owner":null`（resolveMetadata 用 `?? null` 兜底，这个键总在）。
+ * 这种条目要是也按不完整处理，每次清点都得把分块大值逐个取切片、整份解密再
+ * 判一遍，几十个几 MB 的条目就是几十次 D1 查询加几十 MB 解密，结论还和写入
+ * 时一样。
+ *
+ * 仍按不完整处理（照旧解密重判）的：`kind` 为空（写入时宿主没认出来，清点时
+ * 可能认得出）、`owner` 缺这个键或形状不合法（不是这条写入路径存下来的）。
+ */
 function hasCompleteStoredMetadata(stored) {
   return Boolean(
     stored &&
-      safeOwner(stored.owner) !== null &&
+      (stored.owner === null || safeOwner(stored.owner) !== null) &&
       typeof stored.kind === 'string' &&
       stored.kind.length > 0
   );

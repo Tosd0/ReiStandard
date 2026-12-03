@@ -36,6 +36,18 @@ existing per-user key. Legacy ownership is resolved from cloud records on
 read and guard checks, without a browser-side migration dependency. Unknown
 ownership remains unknown. Shared/global data should return `owner: null`.
 
+The resolver's answer at write time is stored as encrypted metadata, and the
+inventory reuses it instead of decrypting the resource again whenever it is
+complete: `kind` is a non-empty string and `owner` is either a valid owner or
+`null`. Returning `{ owner: null, kind }` therefore means "explicitly has no
+owner"; later inventories no longer decrypt or re-resolve that resource, which
+keeps scans of many large shared values (for example content-addressed images)
+cheap. Returning `kind: null` keeps the resource unclassified, so every
+inventory decrypts it and asks the resolver again. `tasks` (and an outbox row's
+`task`) are only passed during inventory scans; if a resolver needs them to find
+an owner, it should return `kind: null` when they are absent, not
+`{ owner: null, kind }`.
+
 `owner.type` and `owner.id` are non-blank strings (`type` at most 100
 characters, `id` at most 300). `owner.label` is optional; when present it is a
 string of at most 300 characters. `ownerGeneration` is a non-negative integer.
