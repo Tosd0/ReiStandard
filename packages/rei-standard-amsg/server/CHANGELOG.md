@@ -1,5 +1,185 @@
 # Changelog — @rei-standard/amsg-server
 
+## 4.0.0
+
+### Major Changes
+
+- b1a621f: `messageType: 'instant'` 改为落库即回，投递在后台跑；单用户 Worker 自带 Durable Object 起跳器
+
+  **这是一处代码与文档不符的修正，建议所有用 instant 的部署迁移。**
+
+  文档对 instant 的描述一直是「任务先落库再处理，投递不绑在请求连接上，客户端断开也没关系」。旧版代码并没有做到：它在请求里同步生成、推送完才响应，客户端必须挂着连接等。在 Cloudflare Worker 上，客户端一断开，请求里没做完的生成就会被取消，只能等 cron 从头再跑一遍；生成慢的时候，请求和 cron 还可能把同一条各发一遍。旧版本的实际行为跟文档对不上，所以这次按文档描述的语义修正。因为响应形状变了，版本号按破坏性变更走 major。
+
+  **1. instant 不再在请求里同步投递**
+
+  `POST /schedule-message` 收到 instant 任务后，落库就返回 `202`，生成和推送在后台跑，客户端交完就可以断开。
+
+  |                      | 以前                                                                                                              | 现在                                                                                                                                                   |
+  | -------------------- | ----------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+  | 响应                 | 发完才回 `200`，带 `messagesSent` / `sentAt` / `retriesUsed` / `reasoningError`；失败回 `500 MESSAGE_SEND_FAILED` | 落库就回 `202`，`data` 与定时任务的 `201` 同形状（`id` / `uuid` / `nextSendAt` / `status: 'pending'` …），另带 `dispatch`                              |
+  | 客户端要不要挂着连接 | 要，断开后请求里没做完的生成会被取消                                                                              | 不用                                                                                                                                                   |
+  | 和 cron 的关系       | 请求里那次不占租约，生成慢时可能和 cron 各发一遍                                                                  | 两边抢同一份租约，只发一次                                                                                                                             |
+  | `firstSendTime`      | 必填且在未来                                                                                                      | 可省（服务端取当前时刻），传了只查格式                                                                                                                 |
+  | 投递链               | 请求内单独的三轮重试                                                                                              | 与定时任务同一条：占位、租约心跳、失败退避（`maxDeliveryRetries`）、fire-time hook、收件箱；`onBeforeFire` 的 `{ defer }` 也能用                       |
+  | 结果怎么拿           | 响应体                                                                                                            | 推送 + `GET /outbox?since=`；思考过程没送到的记在 tick 汇总的 `details.reasoningSkippedTasks`                                                          |
+  | 失败怎么知道         | `500 MESSAGE_SEND_FAILED`                                                                                         | `GET /message?id=`（等重试时 `task.lastError` 有值，终态失败回 `409` 带 `error.details.lastError`），或在 `onFireSettled` 里用 `emitResult` 送一条结果 |
+  | 配置不全             | VAPID 缺了回 `500 VAPID_CONFIG_ERROR`                                                                             | 同上，`webpush` 缺了也在建行前报这个码                                                                                                                 |
+
+  `dispatch` 取值：`kicked`（起跳器已叫醒）、`not_configured`（没配起跳器）、`kick_failed`（叫醒失败）。后两种都等下一跳 cron，不算失败。
+
+  `GET /capabilities` 的 `features` 多一项 `instant-background`，客户端据此判断 worker 是不是新行为。
+
+  **2. 单用户 Worker 的起跳器**
+
+  `createSingleUserCloudflareWorker` 返回值多一个 `InstantTick`（Durable Object 类）。在 wrangler 里加 binding 和 migration，入口导出它即可：
+
+  ```toml
+  [[durable_objects.bindings]]
+  name = "AMSG_INSTANT_TICK"
+  class_name = "AmsgInstantTick"
+
+  [[migrations]]
+  tag = "amsg-instant-tick-v1"
+  new_sqlite_classes = ["AmsgInstantTick"]
+  ```
+
+  ```js
+  const worker = createSingleUserCloudflareWorker(buildConfig);
+  export default worker;
+  export const AmsgInstantTick = worker.InstantTick;
+  ```
+
+  一条任务一个实例，在 alarm 里跑 `runTask`，每次有 15 分钟预算，几条 instant 同时来互不排队；和 cron 抢同一份租约，不会重复发。namespace 随 Worker 上传创建，API token 不用多勾权限。binding 名可用工厂第二个参数 `instantTickBinding` 改；没有这个 binding 时 instant 等下一跳 cron。另导出 `INSTANT_TICK_BINDING`、`kickInstantTick(namespace, uuid)`。
+
+  **3. 其他运行时**
+
+  `createSingleUserServer` / `createReiServer` 的 config 认 `dispatchInstant({ uuid, userId, tenantId, run })`，instant 落库后调一次。`run()` 跑这一条任务（库和密钥已绑好），宿主把它交给不挂在请求上的执行者去调；回调本身会被等待，别把 `run()` 的 promise 返回出来。不配就等下一次 cron（多租户线是下一次 `/send-notifications`）。
+
+  **升级要做的事**
+
+  - 依赖 instant 同步响应字段（`messagesSent`、`reasoningError` 等）或 `500 MESSAGE_SEND_FAILED` 的调用方，改成看 `202` + `dispatch`，结果从推送 / 收件箱拿。
+  - 单用户 Worker 想让 instant 立刻开跑，按上面加 Durable Object 配置；不加也能用，只是要等 cron。
+
+### Minor Changes
+
+- 427a203: 单次 LLM 请求的默认超时从 300 秒放宽到 600 秒
+
+  请求是非流式的，要等完整响应回来。推理模型思考得久、或上游排队时，300 秒会把本来能完成的生成掐断，然后整条重跑。
+
+  |                                              | 以前                      | 现在                                                                                      |
+  | -------------------------------------------- | ------------------------- | ----------------------------------------------------------------------------------------- |
+  | `callLlm` 默认超时（shared）                 | 300 秒                    | 600 秒，新导出 `DEFAULT_LLM_TIMEOUT_MS`                                                   |
+  | instant 单次调用                             | 300 秒                    | 600 秒                                                                                    |
+  | server agentic 循环每轮上限                  | `min(300 秒, 剩余总预算)` | `min(600 秒, 剩余总预算)`；`totalTimeoutMs` 默认仍是 240 秒，不调大它的话每轮实际上限不变 |
+  | 一次性长租约（心跳关掉或适配器不支持续租时） | 默认 10 分钟              | 默认 12 分钟（单次调用上限 + 2 分钟），`DEFAULT_CLAIM_LEASE_MS` 随之变化                  |
+
+  心跳续租可用时（D1 适配器默认如此）租约行为不变。
+
+- da883c3: 新增 `POST /client-state/presence`：查一批 key 在云端在不在，可选给还在用的条目续期
+
+  请求体（加密信封，与 `PUT /client-state` 同一套头）解密后是 `{ namespace, keys, touchOlderThanMs? }`，响应明文 `{ present: [{ key, updatedAt }], missing: [key] }`。只看 key 和时间戳、不读 value 也不解密：present 表示此刻 `GET` 读得出完整值（大值切片缺了算 missing），密文解不开的条目同样报 present。带 `touchOlderThanMs` 时，present 且比它旧的条目连同切片一起把 `updated_at` 改成服务端当前时刻，`clientStateTtl` 清理不再扫到它们。
+
+  内置适配器只有 D1 实现，其他返回 `501 CLIENT_STATE_PRESENCE_NOT_SUPPORTED`；自定义适配器要支持需实现可选的 `getClientStateStamps` 与 `touchClientState`（见 `adapters/interface.js`）。`GET /capabilities` 新增 `client-state-presence`。
+
+- 5af6a82: 新增 `clientStateQuota`：按命名空间限制 `client_state` 占用的存储字节，超出时淘汰最久没用的条目
+
+  配置形如 `{ 命名空间: { maxStoredBytes } }`，单用户 server 与 Cloudflare Worker 都认。量的是落库字节（十六进制密文，约为原文两倍，大值连切片行一起算）。`PUT /client-state` 写完后，受限命名空间超过上限就按条目 `updated_at` 从旧到新整条淘汰（根行与切片行同一事务删除），同一请求写的 key 不淘汰，淘汰条数在 `data.evicted`；写入与 presence 续期都算「用过」。同一请求写进某个命名空间的内容合计就超过上限时，这些写入以 `STATE_QUOTA_EXCEEDED` 进 `data.rejected`、不落库。hook 的 `writeState()` 同样淘汰，自身超限时抛 `RangeError`（`code: 'STATE_QUOTA_EXCEEDED'`）。
+
+  不改表结构。每次写入受限命名空间多一次用量查询，有淘汰时再多一次删除。内置适配器只有 D1 实现；自定义适配器要支持需实现可选的 `getClientStateUsage` 与 `evictClientState`（见 `adapters/interface.js`）。`GET /capabilities` 新增 `client-state-quota`。
+
+- 5e055a3: `onBeforeFire` 的推迟可以把这次触发改到唤醒时刻
+
+  返回 `{ defer: { afterMs, reschedule: true } }` 时，一次性任务的 `next_send_at` 改成唤醒时刻、`retry_after` 清空，相当于把这次触发重新排到那个时刻。过期线（`staleAfterMs`，默认 60 分钟）从新时刻算起，推多少次都不会因为离最初的时刻太远而作废。适合发送时刻事先定不下来的提醒，比如「用户走开 5 分钟后提醒」。
+
+  不带 `reschedule` 的推迟行为不变。循环任务不认这个选项，照普通推迟处理。`GET /capabilities` 的 features 新增 `before-fire-defer-reschedule`。
+
+- 709c296: 任务占位带 `lease_token`（需要补列）；推送订阅、时间戳、`metadata` 等入参校验收紧；租户 token 默认不过期
+
+  **1. `scheduled_messages` 多一列 `lease_token`，升级先补列**
+
+  占位时往这列写一个随机 token，续租和收尾写库（改排期、删行、写失败）都带着它比对，租约过期后被别的 tick 接手的任务，原来那一跳的收尾不会盖掉接手者的进度。老库没这列的话每条到期任务都占位失败、一条不发（tick 汇总里每条进 `details.failedTasks`、`status: 'claim_failed'`）：
+
+  - 多租户（`createReiServer`）：进程首次拿到租户适配器时自动跑 `initSchema`，不用动手。
+  - 单用户 D1：升级后重跑一次 `POST /init-tenant`，或宿主调 `ensureSchema`。`getSchemaVersion` 缺列时回 `ok: false`。
+  - 手工维护表结构：照 `examples/cloudflare-single-user/schema.sql` 加列。
+
+  自定义适配器契约（以 `adapters/interface.js` 为准，全部可选、向后兼容）：`claimTask` 的 `options.leaseToken` / `options.userId`；`renewTaskLease` 的 `options.leaseToken`，返回 `false` 表示行没了或租约已归别人；`updateTaskById` / `deleteTaskById` 的 `options.leaseToken`，只改 / 删 token 仍匹配的行。`listTasks` 排序带 `, id ASC`；`cleanupOldTasks` 一跳最多删 `CLEANUP_BATCH_LIMIT`（100）条。
+
+  **2. tick 汇总与收尾**
+
+  - `details` 新增 `leaseLostTasks`（`[{ taskId, status }]`）：租约过期后被别的 tick 接手、这一跳不再写的任务。`cancelledTasks` 的 `status` 多一个 `cancelled_before_delivery`（过期收场写库时发现行已不在）。
+  - 心跳租约每次续到「现在 + max(90 秒, 3 × `leaseHeartbeatMs`)」。
+  - 过期收场（`expired` / `fast_forwarded`）的任务撤掉名下所有未投递、未 ack 的收件箱行，包括之前几次 occurrence 留下的。
+  - 投递中途租约丢失时，由 `runScheduledTick` 收尾：确认任务行已删除才撤未投递的行，行还在就归接手者管。直接调 `processSingleMessage`、不经 `runScheduledTick` 的宿主要自己做这一步。
+
+  **3. 入参校验**
+
+  - `PUT /push-subscription`：`endpoint` 必须是不带用户名密码的 `https` URL，`http`、`localhost` / `*.localhost`、IP 字面量回 `400 INVALID_PUSH_SUBSCRIPTION`；`fcm:<token>`、`bark:https://…` 这类不带主机名的自定义前缀地址不受这条限制，由宿主注入的推送通道（`webPush`）自己认格式（`file:`、`data:` 等本地取数前缀除外）。已登记的订阅不重新校验；升级前任务 payload 里冻结的老订阅走兜底读取时按同一规则判，不合格视为没有。
+  - `firstSendTime` / `nextSendAt` 只收 ISO 8601 字符串（`YYYY-MM-DD[THH:mm[:ss[.fff]][Z|±hh:mm]]`），否则 `INVALID_TIMESTAMP` / `INVALID_UPDATE_DATA`；`PUT /update-message` 的 `nextSendAt` 必须在未来，改了之后 payload 的 `firstSendTime` 跟着改。
+  - `metadata` 必须是普通对象，数组、字符串等回 `400 INVALID_PARAMETERS`（schedule）/ `INVALID_UPDATE_DATA`（update）；`null` 按没传。
+  - `GET /messages` 的 `status` 只认 `all / pending / sent / failed`，否则 `400 INVALID_PARAMETERS`。
+  - `owner.type` / `owner.id` 空白拒绝，`owner.label` 可省、是 ≤ 300 字符的字符串；cleanup plan 与 client-state / task 的显式 owner 同一套规则。
+
+  **4. 云端数据**
+
+  - `PUT /client-state`：单条 `owner` / `ownerGeneration` 形状不对只进 `data.rejected`（`INVALID_CLOUD_OWNER` / `INVALID_CLOUD_OWNER_GENERATION`），其余照常写；归属停用等守卫错误整批 409。单用户 Worker 对带 4xx `status` 和 `code` 的异常按其状态码回。
+  - 同一 key 的并发写入后写赢、已有归属保留；连续三次撞车才 `409 CLOUD_RESOURCE_CHANGED`。
+  - `/cloud-data/*` 的兜底错误顶层 `code` 固定 `CLOUD_DATA_FAILED`。
+  - cron 的云端清理排在消息投递之后，每跳大约 20 秒预算，一跳内尽量把到期操作跑完；HTTP 发起的那次仍只处理 25 条。
+
+  **5. 多租户 token**
+
+  `createTenantToken` 不传 `expiresInSeconds` 签出的 token 不过期，`/init-tenant` 返回的 token 长期有效，吊销靠删租户配置；`verifyTenantToken` 接受无 `exp` 的 token。升级前签发的、带过期时间的 token 到期照样失效，要重签。并发同 `tenantId` 的 `/init-tenant` 后到的回 `409 TENANT_ALREADY_INITIALIZED`（依赖 `@netlify/blobs` ^10.7.13 的条件写）。
+
+  **6. agentic fire 与推送**
+
+  - `onBeforeFire` / `onLLMOutput` / `executeToolCalls` 都受 `totalTimeoutMs` 约束，超时时宿主拿到的 `signal` 中止、任务按可重试失败收场，`last_error.errorCode` 为 `AGENTIC_TOTAL_TIMEOUT`。工具内部的 `fetch` 要带上 `ctx.signal`。
+  - `createWebCryptoWebPush().sendNotification(subscription, payload, { signal, timeoutMs })` 第三参可选，返回对象带 `acceptsSendOptions: true`；任务取消或租约丢失时未发出的推送会被中止。`createReiServer` 默认用的 npm `web-push` 没有这个口，推送收不到取消信号。VAPID 没配齐的失败 `last_error.errorCode` 为 `VAPID_CONFIG_MISSING`。
+  - `advanceOccurrence` / `planNextOccurrence` / `nextFutureOccurrence` 新增可选第五参 `anchorMs`（任务首发时刻）；每天固定钟点的任务在春令时顺延一次后，第二天回到原钟点。
+
+  **7. Node 版本要求 ≥ 20.3.0**
+
+  `package.json` 的 `engines` 定为 `node >= 20.3.0`。
+
+- 9ddbb21: hook 的 `readState(namespace, { keys })` 一次读多个 key
+
+  只返回存在且分块齐全的条目，库里只查两次（根行一次、分块切片一次），不随 key 数增长，读一批大值不会撞上 Cloudflare 免费套餐每次调用 50 次 D1 查询的上限。D1 适配器的 `getClientState` 新增 `keys` / `keyPrefixes` 选项；`GET /capabilities` 新增 `read-state-keys`。
+
+- ed7f820: 换过主密钥后读到解不开的旧数据，返回 `409 STORED_DATA_UNDECRYPTABLE`
+
+  存储密钥由主密钥派生，重新部署时换了 `AMSG_MASTER_KEY`，之前写进去的数据就解不开了。读到这样的数据时，服务端返回 `409`，`error.code` 是 `STORED_DATA_UNDECRYPTABLE`，`error.message` 说明原因和出路（换回原来的密钥，或清掉云端旧数据）。
+
+  - `GET /messages` 照样列出解不开的任务：只带行上的明文字段（`uuid`、`status`、`nextSendAt`、`lastError` 等），外加 `error: { code, message }`，其余任务照常返回，客户端可以按 `uuid` 取消它。fire-time hook 的 `ctx.listTasks()` 同样处理。
+  - `GET /client-state` 把解不开的 key 列在 `undecryptable: [{ key, updatedAt, code }]` 里，不进 `entries`；全部能解开时不带这个字段。
+  - `PUT /client-state`、`PUT /llm-credentials` 写入旧密钥写过的 key 时照常成功，旧的归属记录按不存在处理并用新密钥重写。
+  - `GET /message`、`PUT /update-message` 碰到解不开的任务返回 `409 STORED_DATA_UNDECRYPTABLE`。
+  - 到点投递解不开的任务时，`lastError.errorCode` 是 `STORED_DATA_UNDECRYPTABLE`。
+  - 新增导出 `StoredDataUndecryptableError`、`isStoredDataUndecryptableError`、`STORED_DATA_UNDECRYPTABLE_CODE`。
+
+### Patch Changes
+
+- ef7b446: 大值读写的 CPU 降到原来的约十分之一
+
+  `bytesToHex` / `hexToBytes` / `bytesToBase64` 改成查表实现，输出与报错和之前逐字节相同，存储密文和请求信封格式不变，新旧版本互读互写。本机 Node 24 上一条 5 MiB 的值：`PUT /client-state` 从约 630 ms 降到约 40 ms，`GET /client-state` 从约 380 ms 降到约 40 ms，hook 的 `readState` 读回从约 210 ms 降到约 20 ms；客户端加密请求体从约 24 ms 降到约 10 ms。server 的提速来自 shared，装上新版 shared 即生效。
+
+- 3272f1c: 自定义前缀的推送地址照常登记
+
+  `PUT /push-subscription` 的 https 规则只管带主机名的地址。`fcm:<token>`、`bark:https://…` 这类不带主机名的自定义前缀地址照常登记，由宿主注入的推送通道（`webPush`）自己认格式；`file:`、`data:`、`blob:`、`javascript:`、`about:` 仍回 `400 INVALID_PUSH_SUBSCRIPTION`。升级前任务 payload 里冻结的老订阅走兜底读取时按同一规则判。
+
+- e5ed2f2: 单用户 Worker 的 instant 起跳器在 alarm 重试时领回自己上一轮的租约
+
+  起跳器实例被重置（部署新版本后的代码更新、Cloudflare 的运行时更新）会打断正在跑的 alarm，Cloudflare 随后重试。起跳器在第一次投递前生成一个租约 token 存进实例存储，重试时用同一个 token 占位，能直接领回上一轮没放掉的租约接着投递。上一轮已经把结果写进收件箱的，重试只补推送，不重新生成。租约在 cron 或别的执行者手里时照旧不发，并打一行 warn。
+
+  - `runTask(ctx, uuid, options?)` 多一个可选的 `options.leaseToken`：占位用这个 token，不现生成。
+  - `claimTask` 的租约契约多一条：行上的 `lease_token` 已经等于传入的 `leaseToken` 时，租约没过期也领得走。内置的 D1 / Postgres / Neon 适配器都已支持；自定义适配器不支持时只认空着 / 已过期的租约，行为不变。
+  - 示例 `wrangler.toml` 加了 `[durable_objects.code_update_strategy]`（`mode = "deferred"`、`max_delay = 900`），让正在跑的生成尽量在旧代码上跑完。
+
+- b78b2f6: 云端数据清点：写入时 `resolveOwner` 返回 `{ owner: null, kind }`（明确没有归属）的资源，清点时直接用已存的分类，不再取切片、整份解密、重新问一遍 `resolveOwner`。`kind` 为空的资源照旧解密重判。
+- Updated dependencies [ef7b446]
+- Updated dependencies [427a203]
+- Updated dependencies [10d916a]
+  - @rei-standard/amsg-shared@0.5.0
+
 ## 4.0.0-next.9
 
 ### Minor Changes
