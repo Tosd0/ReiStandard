@@ -1,5 +1,58 @@
 # Changelog — @rei-standard/amsg-shared
 
+## 0.5.0
+
+### Minor Changes
+
+- 427a203: 单次 LLM 请求的默认超时从 300 秒放宽到 600 秒
+
+  请求是非流式的，要等完整响应回来。推理模型思考得久、或上游排队时，300 秒会把本来能完成的生成掐断，然后整条重跑。
+
+  |                                              | 以前                      | 现在                                                                                      |
+  | -------------------------------------------- | ------------------------- | ----------------------------------------------------------------------------------------- |
+  | `callLlm` 默认超时（shared）                 | 300 秒                    | 600 秒，新导出 `DEFAULT_LLM_TIMEOUT_MS`                                                   |
+  | instant 单次调用                             | 300 秒                    | 600 秒                                                                                    |
+  | server agentic 循环每轮上限                  | `min(300 秒, 剩余总预算)` | `min(600 秒, 剩余总预算)`；`totalTimeoutMs` 默认仍是 240 秒，不调大它的话每轮实际上限不变 |
+  | 一次性长租约（心跳关掉或适配器不支持续租时） | 默认 10 分钟              | 默认 12 分钟（单次调用上限 + 2 分钟），`DEFAULT_CLAIM_LEASE_MS` 随之变化                  |
+
+  心跳续租可用时（D1 适配器默认如此）租约行为不变。
+
+- 10d916a: `sendWebPush` 可以超时 / 中止；`verifyVapidJwt` 可以校 aud；builder 与类型守卫校验更严
+
+  **1. `sendWebPush` 新增 `signal` 和 `timeoutMs`**
+
+  `sendWebPush({ …, signal?, timeoutMs? })`：`timeoutMs` 默认 30000，`signal` 和超时合并，任一触发就停掉请求。失败一律抛 `code: 'PUSH_SEND_FAILED'` 的 `Error`：推送服务回非 2xx 时带 `statusCode`；`fetch` 本身失败、超时或中止时带 `cause`、不带 `statusCode`。响应体最多读 16 KiB，多出来的丢掉。
+
+  **2. `verifyVapidJwt(jwt, publicKey, { expectedAudience })`**
+
+  第三个参数可选。传了 `expectedAudience` 就比对 `aud`；`exp` 超过当前时间 24 小时的 token 拒绝。
+
+  **3. LLM messages 的 `role` 接受 `developer`**
+
+  `validateLlmMessagesShape` 的合法集合是 `system / developer / user / assistant / tool`。
+
+  **4. 类型守卫同时检查该 kind 的必需字段**
+
+  `isContentPush` 要求 `message` 是字符串，`isReasoningPush` 要求 `reasoningContent` 是字符串，`isToolRequestPush` 要求 `toolCalls` 是数组，`isErrorPush` 要求 `code` 和 `message` 是字符串，`isResultPush` 要求 `resultKind` 是字符串。只带 `messageKind` 的对象过不了守卫。
+
+  **5. builder 按枚举校验 `messageType` / `source`**
+
+  五个 builder 对 `messageType` 只认 `MESSAGE_TYPE` 里的值、`source` 只认 `PUSH_SOURCE` 里的值，枚举外抛 `Error`（message 形如 `[amsg-shared] ContentPush: 'messageType' must be one of 'instant' | 'fixed' | 'prompted' | 'auto'`）。
+
+  **6. `concatBytes` 认 `subarray` / `DataView`**
+
+  `toUint8` / `concatBytes` 接受任意 `ArrayBufferView`，按各自的 `byteOffset` / `byteLength` 取段，不会把底层整个 buffer 拼进去。
+
+  **7. Node 版本要求 ≥ 20.3.0**
+
+  `package.json` 的 `engines` 定为 `node >= 20.3.0`（用到 `AbortSignal.any`）。
+
+### Patch Changes
+
+- ef7b446: 大值读写的 CPU 降到原来的约十分之一
+
+  `bytesToHex` / `hexToBytes` / `bytesToBase64` 改成查表实现，输出与报错和之前逐字节相同，存储密文和请求信封格式不变，新旧版本互读互写。本机 Node 24 上一条 5 MiB 的值：`PUT /client-state` 从约 630 ms 降到约 40 ms，`GET /client-state` 从约 380 ms 降到约 40 ms，hook 的 `readState` 读回从约 210 ms 降到约 20 ms；客户端加密请求体从约 24 ms 降到约 10 ms。server 的提速来自 shared，装上新版 shared 即生效。
+
 ## 0.5.0-next.2
 
 ### Patch Changes
