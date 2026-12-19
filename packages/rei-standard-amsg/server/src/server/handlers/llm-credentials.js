@@ -24,7 +24,7 @@
  */
 
 import { deriveUserEncryptionKey, decryptPayload } from '../lib/encryption.js';
-import { getHeader, isPlainObject, parseEncryptedBody, requireUserId } from '../lib/request.js';
+import { bodyTooLargeResponse, getHeader, isPlainObject, parseEncryptedBody, requireUserId } from '../lib/request.js';
 import {
   CRED_ID_MAX_LENGTH,
   CRED_PUT_BATCH_MAX,
@@ -77,8 +77,10 @@ export function createLlmCredentialsHandler(ctx) {
     const userKey = await deriveUserEncryptionKey(userId, masterKey);
     let payload;
     try {
-      payload = await decryptPayload(encryptedBody, userKey);
+      payload = await decryptPayload(encryptedBody, userKey, { maxBytes: ctx.maxRequestBodyBytes });
     } catch (error) {
+      const tooLarge = bodyTooLargeResponse(error);
+      if (tooLarge) return tooLarge;
       if (error instanceof SyntaxError) {
         return err(400, 'INVALID_PAYLOAD_FORMAT', '解密后的数据不是有效 JSON');
       }
@@ -170,8 +172,10 @@ export function createLlmCredentialsHandler(ctx) {
     const userKey = await deriveUserEncryptionKey(userId, masterKey);
     let payload;
     try {
-      payload = await decryptPayload(encryptedBody, userKey);
-    } catch (_error) {
+      payload = await decryptPayload(encryptedBody, userKey, { maxBytes: ctx.maxRequestBodyBytes });
+    } catch (error) {
+      const tooLarge = bodyTooLargeResponse(error);
+      if (tooLarge) return tooLarge;
       return err(400, 'DECRYPTION_FAILED', '请求体解密失败');
     }
     if (!isPlainObject(payload)) return err(400, 'INVALID_PAYLOAD_FORMAT', '解密后的数据必须是 JSON 对象');

@@ -6,9 +6,11 @@ import {
   decryptFromStorage
 } from '../lib/encryption.js';
 import {
+  bodyTooLargeResponse,
   getHeader,
   parseEncryptedBody,
-  requireUserId
+  requireUserId,
+  responseEncryptOptions
 } from '../lib/request.js';
 import {
   CLOUD_RESOURCE_TYPES,
@@ -69,8 +71,10 @@ export function createCloudDataHandler(ctx) {
         const parsed = parseEncryptedBody(body);
         if (!parsed.ok) throw cloudError('INVALID_PAYLOAD', '请求格式无效');
         try {
-          input = await decryptPayload(parsed.data, key);
-        } catch {
+          input = await decryptPayload(parsed.data, key, { maxBytes: ctx.maxRequestBodyBytes });
+        } catch (error) {
+          const tooLarge = bodyTooLargeResponse(error);
+          if (tooLarge) return tooLarge;
           throw cloudError('DECRYPTION_FAILED', '请求解密失败');
         }
         if (!input || typeof input !== 'object' || Array.isArray(input))
@@ -265,7 +269,7 @@ export function createCloudDataHandler(ctx) {
           success: true,
           encrypted: true,
           version: 1,
-          data: await encryptPayload(data, key)
+          data: await encryptPayload(data, key, responseEncryptOptions(ctx, headers))
         }
       };
     } catch (error) {

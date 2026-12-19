@@ -74,7 +74,7 @@ test('1440 idle ticks stop scanning metadata and completed history after bounded
     }
     // A large live mirror and outbox must not add work to an idle day.
     raw._raw.transaction(() => {
-      const putState = raw._raw.prepare('INSERT INTO client_state VALUES (?,?,?,?,?)');
+      const putState = raw._raw.prepare('INSERT INTO client_state (user_id,namespace,key,value,updated_at) VALUES (?,?,?,?,?)');
       const putOutbox = raw._raw.prepare('INSERT INTO message_outbox (user_id,message_id,payload,created_at) VALUES (?,?,?,?)');
       for (let i = 0; i < 2000; i++) putState.run('u','large','live'+i,'cipher',Date.now());
       for (let i = 0; i < 15000; i++) putOutbox.run('u','live'+i,'cipher',Date.now());

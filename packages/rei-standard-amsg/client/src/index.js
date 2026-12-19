@@ -29,11 +29,15 @@
  */
 
 import { base64UrlToBytes, bytesToBase64, validateAvatarUrl } from '@rei-standard/amsg-shared';
+import { gunzipToText, gzipIfSmaller, looksGzipped } from './compression.js';
+import { hashStateValue } from './latest-state-sync.js';
 
 // `TextEncoder` is stateless — hoist once instead of allocating a fresh
 // instance for every encrypt + payload-size check.
 const TEXT_ENCODER = new TextEncoder();
 
+/** @typedef {import('./latest-state-sync.js').StateSyncEntry} StateSyncEntry */
+/** @typedef {import('./latest-state-sync.js').StateHashEntry} StateHashEntry */
 /** @typedef {import('@rei-standard/amsg-shared').MessageKind} MessageKind */
 /** @typedef {import('@rei-standard/amsg-shared').MessageType} MessageType */
 /** @typedef {import('@rei-standard/amsg-shared').PushSource} PushSource */
@@ -111,6 +115,45 @@ function validateCloudOwner(owner) {
  * @property {number|null} [maxPayloadBytes=null]        - Optional local UTF-8 byte cap for outgoing request
  *                                                         payloads before encryption. `null` / omitted means
  *                                                         no SDK-level request-size limit.
+ * @property {string[]} [serverFeatures]                 - 已经知道的服务端 features（`GET /capabilities` 的
+ *                                                         `features`）。给了 SDK 就不再自己探测；传 `[]` 等于
+ *                                                         「什么都不支持」，不探测也不压缩。不给时 SDK 在第一次
+ *                                                         请求时后台探测一次，探测回来之前按不支持处理。
+ * @property {false | CompressionConfig} [compression]   - 传输压缩。默认开，但只在确认服务端支持之后才真正压；
+ *                                                         `false` 把信封和 HTTP 两层都关掉。
+ */
+
+/**
+ * @typedef {Object} CompressionConfig
+ * @property {boolean} [envelope=true]               - 信封压缩：明文先 gzip 再加密，并声明能收压缩过的加密响应。
+ *                                                     服务端要有 `envelope-gzip`。
+ * @property {boolean} [http]                        - 请求体带 `Content-Encoding: gzip`。服务端要有
+ *                                                     `gzip-request-body`，跨域时 CORS 还要放行这个头。
+ *                                                     不写 = 自动：PUT / DELETE 先试，预检过不去就改发不压的；
+ *                                                     POST 等同一个 origin 上有请求证实放行了才压。`true` = 宿主
+ *                                                     担保已放行，所有方法从第一次就压。`false` = 关。
+ * @property {number} [envelopeThresholdBytes=1024]  - 明文不到这么多字节就不做信封压缩。
+ * @property {number} [httpThresholdBytes=16384]     - 最终请求体不到这么多字节就不做 HTTP 层压缩。
+ * @property {(bytes: Uint8Array) => Uint8Array | Promise<Uint8Array>} [gzip] - 备用压缩函数，
+ *                                                     `CompressionStream` 不存在、抛错或产出不完整时用。产出同样要过
+ *                                                     完整性校验；不要改动传进来的字节。
+ * @property {number} [maxDecompressedBytes=134217728] - 响应信封解压后的字节上限（默认 128 MiB）。
+ */
+
+/** @typedef {{ iv: string, authTag: string, encryptedData: string }} EncryptedEnvelope */
+
+/**
+ * @typedef {Object} ReiRequestOptions
+ * @property {string} [method='POST']
+ * @property {unknown} [payload]               - 可 JSON 序列化的值；不给就不带 body。
+ * @property {boolean} [encrypt=true]          - `true`：payload 装进加密信封（要先 `init()`）；`false`：明文 JSON。
+ * @property {Record<string, string | number | boolean | undefined | null>} [query] - 值为 undefined / null 的键跳过。
+ * @property {Record<string, string> | Headers} [headers] - 追加的请求头，盖不掉 SDK 自己设的那些（不分大小写）。
+ * @property {AbortSignal} [signal]
+ * @property {string} [baseUrl]                - 覆盖基址，默认用构造参数的 `baseUrl`。
+ * @property {boolean} [decryptResponse=true]  - 响应是 `{ encrypted: true, data: 信封 }` 时把 `data` 解开。
+ * @property {boolean} [rawResponse=false]     - `true`：直接返回 fetch 的 `Response`，不解析也不解密。
+ * @property {boolean} [compress=true]         - `false`：这一次请求不压缩，也不声明能收压缩的响应。
  */
 
 /**
@@ -392,6 +435,47 @@ const MAX_OUTBOX_PAGE_SIZE = 100;
 /** 服务端 `POST /outbox/ack` 单次 ack 条数上限（amsg-server `MAX_OUTBOX_ACK_IDS`）。 */
 const MAX_OUTBOX_ACK_IDS = 200;
 
+/** 后台探测没得出结论（断网、5xx）之后，至少隔这么久才再探一次。 */
+const FEATURE_PROBE_RETRY_MS = 60_000;
+
+/** 服务端「没读懂请求体」时回的 error.code，都发生在它做任何事之前，重发是安全的。 */
+const UNREADABLE_BODY_CODES = new Set([
+  'UNSUPPORTED_CONTENT_ENCODING',
+  'INVALID_CONTENT_ENCODING',
+  'INVALID_JSON',
+  'INVALID_REQUEST_BODY',
+  'INVALID_ENCRYPTED_PAYLOAD',
+  'INVALID_PAYLOAD_FORMAT',
+  'DECRYPTION_FAILED',
+]);
+
+/**
+ * 压缩过的请求是不是因为压缩才被拒的：`unreadable` = 服务端没读懂请求体；
+ * `too-large` = 解压后超过服务端上限（这个上限不管没压缩的请求）。
+ * @param {Response} res - 只读它的副本，调用方还能照常读 body。
+ * @returns {Promise<'unreadable' | 'too-large' | null>}
+ */
+async function bodyRefusal(res) {
+  if (res.status === 415) return 'unreadable';
+  if (res.status !== 400 && res.status !== 413) return null;
+  const json = await res.clone().json().catch(() => null);
+  const code = json?.error?.code;
+  if (res.status === 413) return code === 'REQUEST_BODY_TOO_LARGE' ? 'too-large' : null;
+  return UNREADABLE_BODY_CODES.has(code) ? 'unreadable' : null;
+}
+
+/** 重复执行和执行一次效果相同的方法：报网络错误时分不清到没到服务端，也可以放心补发。 */
+const REPLAYABLE_METHODS = new Set(['PUT', 'DELETE']);
+
+/** `baseUrl` 可以是相对路径，按页面地址解析；解析不出来的归到同一个空键。 */
+function originOf(url) {
+  try {
+    return new URL(url, globalThis.location?.href).origin;
+  } catch {
+    return '';
+  }
+}
+
 function defaultSleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -438,6 +522,21 @@ export class ReiClient {
       : '';
     /** @private */
     this._maxPayloadBytes = normalizeMaxPayloadBytes(config.maxPayloadBytes);
+    /** @private */
+    this._compression = normalizeCompression(config.compression);
+    /** @private 服务端 features；`null` = 还不知道，一律按不支持处理。 @type {Set<string> | null} */
+    this._serverFeatures = null;
+    /**
+     * 每个 origin 放不放行 `Content-Encoding` 请求头；没有记录 = 还不知道。服务端自报的
+     * features 只说明它读得懂，说明不了 CORS 预检过不过得去，只能靠实际请求证实。
+     * @private @type {Map<string, boolean>}
+     */
+    this._contentEncodingAllowed = new Map();
+    /** @private */
+    this._probing = false;
+    /** @private */
+    this._nextProbeAt = 0;
+    if (config.serverFeatures !== undefined) this.setServerFeatures(config.serverFeatures);
     /**
      * Per-instance latch (set of method names already warned). The
      * low-level dev warning fires at most once per ReiClient per method.
@@ -487,10 +586,12 @@ export class ReiClient {
       return;
     }
 
-    const res = await fetch(`${this._baseUrl}/get-user-key`, {
+    const pending = this._send(`${this._baseUrl}/get-user-key`, {
       method: 'GET',
       headers: this._withServerToken({ 'X-User-Id': this._userId })
     });
+    this._probeServerFeatures();
+    const res = await pending;
 
     const json = await this._readJson(res);
     if (!json.success) {
@@ -517,7 +618,7 @@ export class ReiClient {
    * @throws {Error} When the worker has no VAPID public key configured (503).
    */
   async getVapidPublicKey() {
-    const res = await fetch(`${this._baseUrl}/vapid-public-key`, {
+    const res = await this._send(`${this._baseUrl}/vapid-public-key`, {
       method: 'GET',
       headers: this._withServerToken({})
     });
@@ -541,29 +642,181 @@ export class ReiClient {
    *
    * Sends `X-Client-Token` when a `serverToken` is configured.
    *
+   * 结果顺手记进 SDK 自己用的「已知 features」，之后的请求据此决定压不压缩
+   * （见 {@link ReiClient#getKnownServerFeatures}）。
+   *
    * @returns {Promise<{ serverVersion: string, features: string[] } | null>}
    *   `null` when the worker predates the endpoint (HTTP 404) or the
    *   response is not JSON (e.g. a proxy error page). Other failures
    *   (wrong token, 5xx with a JSON envelope) throw.
    */
   async getCapabilities() {
-    const res = await fetch(`${this._baseUrl}/capabilities`, {
-      method: 'GET',
-      headers: this._withServerToken({})
-    });
-    if (res.status === 404) return null;
-
-    let json;
-    try {
-      json = await this._readJson(res);
-    } catch {
-      return null;
-    }
-    if (!json?.success) throw new Error(json?.error?.message || 'Failed to fetch capabilities');
-    return {
-      serverVersion: typeof json.serverVersion === 'string' ? json.serverVersion : '',
-      features: Array.isArray(json.features) ? json.features : []
+    const before = this._serverFeatures;
+    // 等响应期间别人（宿主、兜底重发）改过 features 就以那次为准，不拿旧结果盖回去。
+    const remember = (features) => {
+      if (this._serverFeatures === before) this._serverFeatures = new Set(features);
     };
+    this._probing = true;
+    try {
+      // 不走 _send：那里会触发后台探测，而这个请求本身就是探测。
+      const res = await fetch(`${this._baseUrl}/capabilities`, {
+        method: 'GET',
+        headers: this._withServerToken({})
+      });
+      if (res.status === 404) {
+        remember([]);
+        return null;
+      }
+
+      let json;
+      try {
+        json = await this._readJson(res);
+      } catch (err) {
+        // 限流、鉴权、网关的错误页，以及读到一半断线，都说明不了服务端的版本，保持「未知」。
+        if (err?.code === 'NON_JSON_RESPONSE' && res.ok) remember([]);
+        return null;
+      }
+      if (!json?.success) throw new Error(json?.error?.message || 'Failed to fetch capabilities');
+      const features = Array.isArray(json.features) ? json.features : [];
+      remember(features);
+      return {
+        serverVersion: typeof json.serverVersion === 'string' ? json.serverVersion : '',
+        features
+      };
+    } finally {
+      this._probing = false;
+      if (!this._serverFeatures) this._nextProbeAt = Date.now() + FEATURE_PROBE_RETRY_MS;
+    }
+  }
+
+  /**
+   * 告诉 SDK 服务端支持哪些 features（宿主自己缓存了 `/capabilities` 时用）。
+   * 传 `null` 回到「未知」，下一次请求时 SDK 会重新在后台探测。
+   *
+   * @param {string[] | null} features
+   * @returns {void}
+   */
+  setServerFeatures(features) {
+    if (features !== null && !Array.isArray(features)) {
+      throw new TypeError('[rei-standard-amsg-client] serverFeatures must be an array of strings or null');
+    }
+    this._serverFeatures = features && new Set(features);
+    this._nextProbeAt = 0;
+  }
+
+  /**
+   * SDK 目前认为服务端支持的 features；`null` 表示还不知道。
+   * @returns {string[] | null}
+   */
+  getKnownServerFeatures() {
+    return this._serverFeatures && [...this._serverFeatures];
+  }
+
+  // ─── Reusable encrypted transport ───────────────────────────────
+
+  /**
+   * 把一个值加密成请求信封。宿主自己拼请求时用；能用 {@link ReiClient#request} 就用它，
+   * 服务端读不懂压缩内容时的重发由它负责，这里不管。
+   *
+   * 已知服务端有 `envelope-gzip`、明文够大、而且压完更小时自动先压缩。
+   *
+   * @param {unknown} payload - 可 JSON 序列化的值；字符串视为已经序列化好的 JSON，不再序列化。
+   * @param {{ gzip?: boolean }} [opts] - `false` 一定不压；`true` 不看服务端能力、配置和体积
+   *   门槛直接压（压完不更小时仍然用原文）。
+   * @returns {Promise<EncryptedEnvelope>}
+   */
+  async encryptPayload(payload, { gzip } = {}) {
+    const json = typeof payload === 'string' ? payload : JSON.stringify(payload);
+    if (json === undefined) {
+      throw new TypeError('[rei-standard-amsg-client] payload must be JSON-serializable');
+    }
+    const bytes = TEXT_ENCODER.encode(json);
+    const packed = gzip === undefined
+      ? await this._gzipForEnvelope(bytes)
+      : gzip ? await gzipIfSmaller(bytes, this._compression.gzip) : null;
+    return this._sealBytes(packed || bytes);
+  }
+
+  /**
+   * 解开一个信封，里面是 gzip 时自动解压。
+   *
+   * @param {EncryptedEnvelope} envelope
+   * @returns {Promise<any>} `JSON.parse` 之后的值。
+   * @throws {Error} 解压后超过 `compression.maxDecompressedBytes` 时 `code: 'DECOMPRESSED_TOO_LARGE'`。
+   */
+  async decryptPayload(envelope) {
+    if (!this._userKey) throw new Error('[rei-standard-amsg-client] Not initialised. Call init() first.');
+
+    const { iv, authTag, encryptedData } = envelope || {};
+    if (typeof iv !== 'string' || typeof authTag !== 'string' || typeof encryptedData !== 'string') {
+      throw new Error('[rei-standard-amsg-client] Invalid encrypted payload');
+    }
+
+    const ivBytes = this._fromBase64(iv);
+    const authTagBytes = this._fromBase64(authTag);
+    const encryptedBytes = this._fromBase64(encryptedData);
+    const cipherBytes = new Uint8Array(encryptedBytes.length + authTagBytes.length);
+    cipherBytes.set(encryptedBytes);
+    cipherBytes.set(authTagBytes, encryptedBytes.length);
+
+    const key = await this._aesKey();
+    const plain = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: ivBytes }, key, cipherBytes));
+    return JSON.parse(looksGzipped(plain)
+      ? await gunzipToText(plain, this._compression.maxDecompressedBytes)
+      : new TextDecoder().decode(plain));
+  }
+
+  /**
+   * 发一个带鉴权、加密和压缩的请求。给宿主自己挂在 worker 上的路由用，不用再拼一遍
+   * 请求头和信封。
+   *
+   * 自动带 `X-User-Id`、`X-Client-Token`（配了 `serverToken` 时）、`X-Response-Encrypted`、
+   * `X-Encryption-Version`。`maxPayloadBytes` 同样生效。
+   *
+   * 压缩过的请求被回 415、或 400 加「读不懂请求体」那几个 code、或 413 加
+   * `REQUEST_BODY_TOO_LARGE` 时，SDK 会不压缩重发一次。自己的路由只能在还没做任何事
+   * 的时候回这些，否则同一个请求会执行两遍。
+   *
+   * @param {string} path - 接在基址后面的路径，如 `/my-route`。
+   * @param {ReiRequestOptions} [options]
+   * @returns {Promise<any>} 响应 JSON（非 2xx 的信封也原样返回）；`rawResponse: true` 时是 `Response`。
+   * @throws {Error} 响应不是 JSON 时带 `status` 和 `code: 'NON_JSON_RESPONSE'`。
+   */
+  async request(path, options = {}) {
+    const {
+      method = 'POST', payload, encrypt = true, query, headers, signal,
+      baseUrl = this._baseUrl, decryptResponse = true, rawResponse = false, compress = true,
+    } = options;
+
+    const json = payload === undefined ? undefined : JSON.stringify(payload);
+    if (json !== undefined) this._assertPayloadSize(json, 'request');
+
+    const params = new URLSearchParams();
+    for (const [name, value] of Object.entries(query || {})) {
+      if (value !== undefined && value !== null) params.set(name, String(value));
+    }
+    const qs = params.toString();
+    const url = `${baseUrl.replace(/\/+$/, '')}${path.startsWith('/') ? '' : '/'}${path}`
+      + (qs ? `${path.includes('?') ? '&' : '?'}${qs}` : '');
+
+    const res = await this._send(url, {
+      method,
+      json,
+      encrypt,
+      signal,
+      compress,
+      extraHeaders: headers,
+      headers: this._withServerToken({
+        'X-User-Id': this._userId,
+        'X-Response-Encrypted': 'true',
+        'X-Encryption-Version': '1'
+      })
+    });
+    if (rawResponse) return res;
+
+    const body = await this._readJson(res);
+    if (!decryptResponse || body?.encrypted !== true || !body.data) return body;
+    return { ...body, data: await this._decrypt(body.data) };
   }
 
   // ─── Public API ─────────────────────────────────────────────────
@@ -608,20 +861,7 @@ export class ReiClient {
     this._sanitizeAvatarUrl(payload);
     const json = JSON.stringify(payload);
     this._assertPayloadSize(json, 'scheduleMessage');
-    const encrypted = await this._encrypt(json);
-
-    const res = await fetch(`${this._baseUrl}/schedule-message`, {
-      method: 'POST',
-      headers: this._withServerToken({
-        'Content-Type': 'application/json',
-        'X-User-Id': this._userId,
-        'X-Payload-Encrypted': 'true',
-        'X-Encryption-Version': '1'
-      }),
-      body: JSON.stringify(encrypted)
-    });
-
-    return this._readJson(res);
+    return this._sendEncrypted('POST', '/schedule-message', json);
   }
 
   /**
@@ -1041,20 +1281,7 @@ export class ReiClient {
     }
     const json = JSON.stringify(updates);
     this._assertPayloadSize(json, 'updateMessage');
-    const encrypted = await this._encrypt(json);
-
-    const res = await fetch(`${this._baseUrl}/update-message?id=${encodeURIComponent(uuid)}`, {
-      method: 'PUT',
-      headers: this._withServerToken({
-        'Content-Type': 'application/json',
-        'X-User-Id': this._userId,
-        'X-Payload-Encrypted': 'true',
-        'X-Encryption-Version': '1'
-      }),
-      body: JSON.stringify(encrypted)
-    });
-
-    return this._readJson(res);
+    return this._sendEncrypted('PUT', `/update-message?id=${encodeURIComponent(uuid)}`, json);
   }
 
   /**
@@ -1064,7 +1291,7 @@ export class ReiClient {
    * @returns {Promise<Object>}
    */
   async cancelMessage(uuid) {
-    const res = await fetch(`${this._baseUrl}/cancel-message?id=${encodeURIComponent(uuid)}`, {
+    const res = await this._send(`${this._baseUrl}/cancel-message?id=${encodeURIComponent(uuid)}`, {
       method: 'DELETE',
       headers: this._withServerToken({ 'X-User-Id': this._userId })
     });
@@ -1088,27 +1315,7 @@ export class ReiClient {
     if (opts.offset != null) params.set('offset', String(opts.offset));
 
     const qs = params.toString();
-    const url = `${this._baseUrl}/messages${qs ? '?' + qs : ''}`;
-
-    const res = await fetch(url, {
-      method: 'GET',
-      headers: this._withServerToken({
-        'X-User-Id': this._userId,
-        'X-Response-Encrypted': 'true',
-        'X-Encryption-Version': '1'
-      })
-    });
-
-    const json = await this._readJson(res);
-    if (!json?.success || json?.encrypted !== true) return json;
-
-    const decrypted = await this._decrypt(json.data);
-    return {
-      success: true,
-      encrypted: true,
-      version: json.version || 1,
-      data: decrypted
-    };
+    return this._readEncrypted(`/messages${qs ? '?' + qs : ''}`);
   }
 
   /**
@@ -1126,28 +1333,18 @@ export class ReiClient {
    * `updateMessage` 同一口径）。老 worker 没有这个路由 → 404 `NOT_FOUND`，用
    * `getCapabilities()` 的 `get-message-detail` 探测。
    *
+   * 只想看任务状态、用不上 metadata 时传 `includeMetadata: false`，返回的 `task`
+   * 不含 `metadata` 键，省下整份 metadata 的传输量。worker 要有
+   * `get-message-without-metadata`；没有的会忽略这个参数、照旧返回全量。
+   *
    * @param {string} uuid - Task UUID.
+   * @param {{ includeMetadata?: boolean }} [options]
    * @returns {Promise<Object>} `{ success, encrypted, version, data: { task } }`
    */
-  async getMessage(uuid) {
-    const res = await fetch(`${this._baseUrl}/message?id=${encodeURIComponent(uuid)}`, {
-      method: 'GET',
-      headers: this._withServerToken({
-        'X-User-Id': this._userId,
-        'X-Response-Encrypted': 'true',
-        'X-Encryption-Version': '1'
-      })
-    });
-
-    const json = await this._readJson(res);
-    if (!json?.success || json?.encrypted !== true) return json;
-
-    return {
-      success: true,
-      encrypted: true,
-      version: json.version || 1,
-      data: await this._decrypt(json.data)
-    };
+  async getMessage(uuid, { includeMetadata } = {}) {
+    return this._readEncrypted(
+      `/message?id=${encodeURIComponent(uuid)}${includeMetadata === false ? '&includeMetadata=false' : ''}`
+    );
   }
 
   // Cloud management always reads server records, never a browser-side owner list.
@@ -1287,21 +1484,16 @@ export class ReiClient {
    * @returns {Promise<CloudDataResponse<T>>}
    */
   async _cloudDataRequest(path, payload) {
-    const headers = this._withServerToken({
-      'X-User-Id': this._userId,
-      'X-Response-Encrypted': 'true',
-      'X-Encryption-Version': '1'
-    });
-    let body;
-    if (payload !== undefined) {
-      const json = JSON.stringify(payload);
-      this._assertPayloadSize(json, 'cloudData');
-      body = JSON.stringify(await this._encrypt(json));
-      headers['Content-Type'] = 'application/json';
-      headers['X-Payload-Encrypted'] = 'true';
-    }
-    const response = await fetch(`${this._baseUrl}${path}`, {
-      method: payload === undefined ? 'GET' : 'POST', headers, body
+    const json = payload === undefined ? undefined : JSON.stringify(payload);
+    if (json !== undefined) this._assertPayloadSize(json, 'cloudData');
+    const response = await this._send(`${this._baseUrl}${path}`, {
+      method: json === undefined ? 'GET' : 'POST',
+      json,
+      headers: this._withServerToken({
+        'X-User-Id': this._userId,
+        'X-Response-Encrypted': 'true',
+        'X-Encryption-Version': '1'
+      })
     });
     const result = await this._readJson(response);
     if (!result?.success || result.encrypted !== true) return result;
@@ -1338,35 +1530,109 @@ export class ReiClient {
    * `data.rejected: [{ index, namespace, key, code, message }]`; when all
    * entries are accepted the response shape is unchanged (no `rejected`).
    *
-   * @param {Array<{ namespace: string, key: string, value: string | null, updatedAt: number, owner?: CloudOwner, kind?: string, ownerGeneration?: number }>} entries
+   * 只带哈希：条目可以不给 `value`、改给 `valueSha256`（{@link hashStateValue} 算出来的），
+   * 意思是「内容要是没变就只更新时间戳」。worker 要有 `client-state-value-hash`，没有的
+   * 会按 `INVALID_STATE_VALUE` 逐条拒。命中的计入 `upserted`，同时计入
+   * `data.unchanged`；没命中的什么都没写，列在 `data.valueRequired: [{ namespace, key }]`
+   * 里，要带完整 `value` 再发一次。不想自己处理补发就用 {@link ReiClient#syncClientState}。
+   *
+   * @param {Array<StateSyncEntry | StateHashEntry>} entries
    *   - `value`: pre-serialized string (the SDK does not stringify it for you).
    *     `null` 表示删掉这个 key（连大值的切片行一起），同样按 `updatedAt`
    *     last-write-wins，被拦下的进 `data.skippedEntries`。server 特性位
    *     `client-state-delete` 起认（`getCapabilities()` 探测）；老 server 会按
    *     `INVALID_STATE_VALUE` 逐条拒掉 null 条目，其余条目照常入库。
    *   - `updatedAt`: epoch milliseconds.
-   * @returns {Promise<Object>} `{ success, data?: { upserted, skipped, deleted?, skippedEntries?, rejected? }, error? }`
+   * @param {{ compress?: boolean }} [options] - `compress: false`：这一次请求不压缩（例如内容本身
+   *   压不动、不值得让服务端花 CPU 解压的大值）。
+   * @returns {Promise<Object>} `{ success, data?: { upserted, skipped, deleted?, skippedEntries?, rejected?, unchanged?, valueRequired? }, error? }`
    */
-  async putClientState(entries) {
+  async putClientState(entries, { compress } = {}) {
     if (!Array.isArray(entries) || entries.length === 0) {
       throw new TypeError('[rei-standard-amsg-client] entries must be a non-empty array');
     }
     const json = JSON.stringify({ entries });
     this._assertPayloadSize(json, 'putClientState');
-    const encrypted = await this._encrypt(json);
+    return this._sendEncrypted('PUT', '/client-state', json, { compress });
+  }
 
-    const res = await fetch(`${this._baseUrl}/client-state`, {
-      method: 'PUT',
-      headers: this._withServerToken({
-        'Content-Type': 'application/json',
-        'X-User-Id': this._userId,
-        'X-Payload-Encrypted': 'true',
-        'X-Encryption-Version': '1'
-      }),
-      body: JSON.stringify(encrypted)
-    });
+  /**
+   * 和 {@link ReiClient#putClientState} 一样写入一批条目，但内容没变的大值不重传。
+   *
+   * 大条目先只发哈希问一遍，服务端说内容不一致（或还没有）的再补发完整内容，所以
+   * 最多两趟请求。worker 没有 `client-state-value-hash`、或者没有条目达到
+   * `minHashBytes` 时就是一次普通的 `putClientState`。
+   *
+   * 两趟之间不是一个事务：第二趟失败时（网络错误、`maxPayloadBytes` 超限会抛错，服务端
+   * 拒绝会回失败信封），第一趟写进去的已经落库。整批重试是安全的（last-write-wins）。
+   *
+   * 返回值可以直接交给 `classifyClientStateWrite(entries, response)`，这个方法也可以
+   * 当 `createLatestStateSync` 的 `send`。
+   *
+   * @param {StateSyncEntry[]} entries - 带完整 `value` 的条目。
+   * @param {{ minHashBytes?: number, compress?: boolean }} [options] - `minHashBytes`：`value` 的 UTF-8
+   *   字节数达到这个值才先发哈希，默认 4096。`compress: false`：这几趟请求都不压缩。
+   * @returns {Promise<Object>} 形状同 `putClientState`，是两趟合并后的结果，不含 `valueRequired`。
+   *   第二趟回了失败信封时为 `{ success: false, error, data: <第一趟的 data> }`。
+   */
+  async syncClientState(entries, { minHashBytes = 4096, compress } = {}) {
+    if (!Array.isArray(entries) || !this._serverFeatures?.has('client-state-value-hash')) {
+      return this.putClientState(entries, { compress });
+    }
+    // 下面要等好几次异步，调用方这期间可能清空或改动原数组。
+    entries = entries.map((entry) => (entry && typeof entry === 'object' ? { ...entry } : entry));
+    const idOf = (entry) => JSON.stringify([entry?.namespace, entry?.key]);
+    const hashed = new Set();
+    const probe = await Promise.all(entries.map(async (entry, index) => {
+      const value = entry?.value;
+      if (typeof value !== 'string') return entry;
+      // 字符数不会多于字节数，先比字符数，大值就不用多编码一遍。
+      if (value.length < minHashBytes && TEXT_ENCODER.encode(value).length < minHashBytes) return entry;
+      hashed.add(index);
+      const { value: _omitted, ...rest } = entry;
+      return { ...rest, valueSha256: await hashStateValue(value) };
+    }));
+    // valueRequired 只按 namespace/key 点名，同一批里有重名条目就对不回是哪一条。
+    if (hashed.size === 0 || new Set(entries.map(idOf)).size !== entries.length) {
+      return this.putClientState(entries, { compress });
+    }
 
-    return this._readJson(res);
+    const first = await this.putClientState(probe, { compress });
+    if (first?.success !== true) return first;
+    const firstData = first.data || {};
+
+    const required = new Set((firstData.valueRequired || []).map(idOf));
+    const resend = new Set([...hashed].filter((index) => required.has(idOf(entries[index]))));
+    for (const { index, code } of firstData.rejected || []) {
+      if (!hashed.has(index)) continue;
+      if (code === 'INVALID_STATE_VALUE') {
+        // 服务端不认识这种条目，说明手上的 features 过期了；不重置的话以后每次都要白跑一趟。
+        this._forgetServerFeatures();
+        resend.add(index);
+      } else if (code === 'INVALID_STATE_VALUE_HASH') {
+        resend.add(index);
+      }
+    }
+    if (resend.size === 0) return first;
+
+    const indexes = [...resend].sort((a, b) => a - b);
+    const second = await this.putClientState(indexes.map((index) => entries[index]), { compress });
+    if (second?.success !== true) return { success: false, error: second?.error, data: first.data };
+    const secondData = second.data || {};
+
+    const { valueRequired: _resolved, rejected: _firstRejected, ...data } = firstData;
+    for (const count of ['upserted', 'skipped', 'deleted', 'evicted', 'unknown']) {
+      if (secondData[count] !== undefined) data[count] = (data[count] ?? 0) + secondData[count];
+    }
+    if (secondData.skippedEntries) {
+      data.skippedEntries = [...(data.skippedEntries || []), ...secondData.skippedEntries];
+    }
+    const rejected = [
+      ...(firstData.rejected || []).filter((item) => !resend.has(item.index)),
+      ...(secondData.rejected || []).map((item) => ({ ...item, index: indexes[item.index] })),
+    ].sort((a, b) => a.index - b.index);
+    if (rejected.length > 0) data.rejected = rejected;
+    return { ...first, data };
   }
 
   /**
@@ -1388,28 +1654,9 @@ export class ReiClient {
     if (key !== undefined && (typeof key !== 'string' || !key.trim() || key.length > 256 || /[\u0000-\u001f]/.test(key))) {
       throw new TypeError('getClientState key must be a non-empty string without control characters');
     }
-    const res = await fetch(
-      `${this._baseUrl}/client-state?namespace=${encodeURIComponent(namespace)}${key === undefined ? '' : `&key=${encodeURIComponent(key)}`}`,
-      {
-        method: 'GET',
-        headers: this._withServerToken({
-          'X-User-Id': this._userId,
-          'X-Response-Encrypted': 'true',
-          'X-Encryption-Version': '1'
-        })
-      }
+    return this._readEncrypted(
+      `/client-state?namespace=${encodeURIComponent(namespace)}${key === undefined ? '' : `&key=${encodeURIComponent(key)}`}`
     );
-
-    const json = await this._readJson(res);
-    if (!json?.success || json?.encrypted !== true) return json;
-
-    const decrypted = await this._decrypt(json.data);
-    return {
-      success: true,
-      encrypted: true,
-      version: json.version || 1,
-      data: decrypted
-    };
   }
 
   /**
@@ -1447,7 +1694,7 @@ export class ReiClient {
    * @returns {Promise<Object>} `{ success, data?: { deleted }, error? }`
    */
   async clearClientState() {
-    const res = await fetch(`${this._baseUrl}/client-state`, {
+    const res = await this._send(`${this._baseUrl}/client-state`, {
       method: 'DELETE',
       headers: this._withServerToken({ 'X-User-Id': this._userId })
     });
@@ -1548,20 +1795,7 @@ export class ReiClient {
 
     const json = JSON.stringify(body);
     this._assertPayloadSize(json, 'putPushSubscription');
-    const encrypted = await this._encrypt(json);
-
-    const res = await fetch(`${this._baseUrl}/push-subscription`, {
-      method: 'PUT',
-      headers: this._withServerToken({
-        'Content-Type': 'application/json',
-        'X-User-Id': this._userId,
-        'X-Payload-Encrypted': 'true',
-        'X-Encryption-Version': '1'
-      }),
-      body: JSON.stringify(encrypted)
-    });
-
-    return this._readJson(res);
+    return this._sendEncrypted('PUT', '/push-subscription', json);
   }
 
   /**
@@ -1574,7 +1808,7 @@ export class ReiClient {
    * @returns {Promise<Object>} `{ success, data?: { exists, updatedAt, endpoint }, error? }`
    */
   async getPushSubscription() {
-    const res = await fetch(`${this._baseUrl}/push-subscription`, {
+    const res = await this._send(`${this._baseUrl}/push-subscription`, {
       method: 'GET',
       headers: this._withServerToken({ 'X-User-Id': this._userId })
     });
@@ -1590,7 +1824,7 @@ export class ReiClient {
    * @returns {Promise<Object>} `{ success, data?: { deleted }, error? }`
    */
   async deletePushSubscription() {
-    const res = await fetch(`${this._baseUrl}/push-subscription`, {
+    const res = await this._send(`${this._baseUrl}/push-subscription`, {
       method: 'DELETE',
       headers: this._withServerToken({ 'X-User-Id': this._userId })
     });
@@ -1624,20 +1858,7 @@ export class ReiClient {
     }
     const json = JSON.stringify({ credentials });
     this._assertPayloadSize(json, 'putLlmCredentials');
-    const encrypted = await this._encrypt(json);
-
-    const res = await fetch(`${this._baseUrl}/llm-credentials`, {
-      method: 'PUT',
-      headers: this._withServerToken({
-        'Content-Type': 'application/json',
-        'X-User-Id': this._userId,
-        'X-Payload-Encrypted': 'true',
-        'X-Encryption-Version': '1'
-      }),
-      body: JSON.stringify(encrypted)
-    });
-
-    return this._readJson(res);
+    return this._sendEncrypted('PUT', '/llm-credentials', json);
   }
 
   /**
@@ -1648,7 +1869,7 @@ export class ReiClient {
    * @returns {Promise<Object>} `{ success, data?: { credentials: [{ credId, updatedAt }] }, error? }`
    */
   async listLlmCredentials() {
-    const res = await fetch(`${this._baseUrl}/llm-credentials`, {
+    const res = await this._send(`${this._baseUrl}/llm-credentials`, {
       method: 'GET',
       headers: this._withServerToken({ 'X-User-Id': this._userId })
     });
@@ -1682,20 +1903,7 @@ export class ReiClient {
       throw new TypeError('[rei-standard-amsg-client] all 与 credIds 不能同时出现');
     }
     const body = wantsAll ? { all: true } : { credIds };
-    const encrypted = await this._encrypt(JSON.stringify(body));
-
-    const res = await fetch(`${this._baseUrl}/llm-credentials`, {
-      method: 'DELETE',
-      headers: this._withServerToken({
-        'Content-Type': 'application/json',
-        'X-User-Id': this._userId,
-        'X-Payload-Encrypted': 'true',
-        'X-Encryption-Version': '1'
-      }),
-      body: JSON.stringify(encrypted)
-    });
-
-    return this._readJson(res);
+    return this._sendEncrypted('DELETE', '/llm-credentials', JSON.stringify(body));
   }
 
   // ─── Message outbox（服务端投递账本） ─────────────────────────────
@@ -1746,24 +1954,7 @@ export class ReiClient {
     }
 
     const qs = params.toString();
-    const res = await fetch(`${this._baseUrl}/outbox${qs ? '?' + qs : ''}`, {
-      method: 'GET',
-      headers: this._withServerToken({
-        'X-User-Id': this._userId,
-        'X-Response-Encrypted': 'true',
-        'X-Encryption-Version': '1'
-      })
-    });
-
-    const json = await this._readJson(res);
-    if (!json?.success || json?.encrypted !== true) return json;
-
-    return {
-      success: true,
-      encrypted: true,
-      version: json.version || 1,
-      data: await this._decrypt(json.data)
-    };
+    return this._readEncrypted(`/outbox${qs ? '?' + qs : ''}`);
   }
 
   /**
@@ -1797,20 +1988,7 @@ export class ReiClient {
 
     const json = JSON.stringify({ messageIds });
     this._assertPayloadSize(json, 'ackOutbox');
-    const encrypted = await this._encrypt(json);
-
-    const res = await fetch(`${this._baseUrl}/outbox/ack`, {
-      method: 'POST',
-      headers: this._withServerToken({
-        'Content-Type': 'application/json',
-        'X-User-Id': this._userId,
-        'X-Payload-Encrypted': 'true',
-        'X-Encryption-Version': '1'
-      }),
-      body: JSON.stringify(encrypted)
-    });
-
-    return this._readJson(res);
+    return this._sendEncrypted('POST', '/outbox/ack', json);
   }
 
   // ─── Local preflight (no network) ────────────────────────────────
@@ -1858,6 +2036,195 @@ export class ReiClient {
         { method: methodName, actualBytes: bytes, limitBytes: this._maxPayloadBytes }
       );
     }
+  }
+
+  // ─── amsg-server transport ───────────────────────────────────────
+
+  /**
+   * 所有发往 amsg-server 的请求的出口：加密、压缩、服务端读不懂压缩内容时的重发都在
+   * 这里。instant 那条线不走这里——它可能指向 `@rei-standard/amsg-instant`，压缩
+   * 约定是另一套。
+   *
+   * @private
+   * @param {string} url
+   * @param {{ method: string, headers: Record<string, string>, extraHeaders?: Record<string, string> | Headers, json?: string, encrypt?: boolean, signal?: AbortSignal, compress?: boolean }} request
+   *   `json` 是序列化好的明文；不给就不带 body。`compress: false` 这一次不压缩。
+   * @returns {Promise<Response>}
+   */
+  async _send(url, request) {
+    const { res, compressed } = await this._sendOnce(url, request, request.compress !== false);
+    const refusal = compressed ? await bodyRefusal(res) : null;
+    if (!refusal) return res;
+
+    const { res: plainRes } = await this._sendOnce(url, request, false);
+    // 读不懂、不压缩就行：手上的 features 不准（服务端回退了版本、宿主给错了）。不压缩还是
+    // 读不懂，说明问题不在压缩；超过解压上限也不代表服务端不支持压缩。这两种 features 都留着。
+    if (refusal === 'unreadable' && (await bodyRefusal(plainRes)) !== 'unreadable') {
+      this._forgetServerFeatures();
+    }
+    return plainRes;
+  }
+
+  /**
+   * @private
+   * @param {string} url
+   * @param {{ method: string, headers: Record<string, string>, extraHeaders?: Record<string, string> | Headers, json?: string, encrypt?: boolean, signal?: AbortSignal }} request
+   * @param {boolean} allowGzip
+   * @returns {Promise<{ res: Response, compressed: boolean }>}
+   */
+  async _sendOnce(url, { method, headers, extraHeaders, json, encrypt = true, signal }, allowGzip) {
+    const init = { method, headers: { ...headers } };
+    if (signal) init.signal = signal;
+    const origin = originOf(url);
+    const replayable = REPLAYABLE_METHODS.has(method.toUpperCase());
+    let body;
+    let packed = null;
+    let packedBody = null;
+
+    if (json !== undefined) {
+      init.headers['Content-Type'] = 'application/json';
+      body = json;
+      if (encrypt) {
+        init.headers['X-Payload-Encrypted'] = 'true';
+        const bytes = TEXT_ENCODER.encode(json);
+        if (allowGzip) packed = await this._gzipForEnvelope(bytes);
+        body = JSON.stringify(await this._sealBytes(packed || bytes));
+      }
+      if (allowGzip && this._mayUseContentEncoding(origin, replayable)) packedBody = await this._gzipForHttp(body);
+      if (packedBody) init.headers['Content-Encoding'] = 'gzip';
+      init.body = packedBody || body;
+    }
+
+    // 借已有的头声明能收压缩响应：新头名会让只放行固定名单的 CORS 预检失败。
+    if (
+      allowGzip && init.headers['X-Response-Encrypted'] === 'true'
+      && this._compression.envelope && this._serverFeatures?.has('envelope-gzip')
+      && typeof DecompressionStream !== 'undefined'
+    ) {
+      init.headers['X-Response-Encrypted'] = 'true, gzip';
+    }
+
+    if (extraHeaders) {
+      // 只是大小写不同的同名头，fetch 会拼成逗号分隔的一个值，所以先剔掉 SDK 已经设了的。
+      const own = new Set(Object.keys(init.headers).map((name) => name.toLowerCase()));
+      const extra = [...new Headers(extraHeaders)].filter(([name]) => !own.has(name));
+      init.headers = { ...Object.fromEntries(extra), ...init.headers };
+    }
+
+    const pending = fetch(url, init);
+    // 业务请求先出门，探测跟在后面，不占它的往返。取公钥、取消任务这类既没有 body 也没有
+    // 加密响应的请求用不上压缩，不为它们多发一次。
+    if (json !== undefined || headers['X-Response-Encrypted']) this._probeServerFeatures();
+    try {
+      const res = await pending;
+      // 能拿到响应就说明预检放行了这个头，跟状态码无关。
+      if (packedBody) this._contentEncodingAllowed.set(origin, true);
+      return { res, compressed: !!(packed || packedBody) };
+    } catch (err) {
+      // 预检没放行 Content-Encoding 在这里只表现成网络错误，和断网分不开：去掉这个头
+      // 补发一次，发得通才算是它的问题。
+      const suspectHeader = packedBody && this._compression.http === 'auto' && replayable
+        && !this._contentEncodingAllowed.get(origin) && !signal?.aborted;
+      if (!suspectHeader) throw err;
+    }
+
+    const { 'Content-Encoding': _dropped, ...plainHeaders } = init.headers;
+    const res = await fetch(url, { ...init, headers: plainHeaders, body });
+    // 并发的另一个请求可能已经证实放行了，那就以它为准。
+    if (!this._contentEncodingAllowed.has(origin)) this._contentEncodingAllowed.set(origin, false);
+    return { res, compressed: !!packed };
+  }
+
+  /**
+   * 这个请求能不能带 `Content-Encoding`。POST 失败了不能补发，所以要等别的请求先证实。
+   * @private
+   * @param {string} origin
+   * @param {boolean} replayable
+   * @returns {boolean}
+   */
+  _mayUseContentEncoding(origin, replayable) {
+    if (this._compression.http !== 'auto') return this._compression.http;
+    return this._contentEncodingAllowed.get(origin) ?? replayable;
+  }
+
+  /**
+   * 还不知道服务端 features 时在后台问一次。不返回 Promise，失败也不往外抛。
+   * @private
+   */
+  _probeServerFeatures() {
+    if (this._serverFeatures || this._probing || Date.now() < this._nextProbeAt) return;
+    this.getCapabilities().catch(() => {});
+  }
+
+  /**
+   * 手上的 features 被证明不准：回到「未知」，过一会儿再探。隔这一段是怕服务端自报支持、
+   * 中间的代理却不让过，那样每个请求都会先失败一次。
+   * @private
+   */
+  _forgetServerFeatures() {
+    this._serverFeatures = null;
+    this._nextProbeAt = Date.now() + FEATURE_PROBE_RETRY_MS;
+  }
+
+  /** @private @param {Uint8Array} bytes @returns {Promise<Uint8Array | null>} */
+  async _gzipForEnvelope(bytes) {
+    const { envelope, envelopeThresholdBytes, gzip } = this._compression;
+    if (!envelope || bytes.length < envelopeThresholdBytes || !this._serverFeatures?.has('envelope-gzip')) return null;
+    return gzipIfSmaller(bytes, gzip);
+  }
+
+  /** @private @param {string} body @returns {Promise<Uint8Array | null>} */
+  async _gzipForHttp(body) {
+    const { httpThresholdBytes, gzip } = this._compression;
+    if (!this._serverFeatures?.has('gzip-request-body')) return null;
+    const bytes = TEXT_ENCODER.encode(body);
+    return bytes.length < httpThresholdBytes ? null : gzipIfSmaller(bytes, gzip);
+  }
+
+  /**
+   * 加密请求体的写接口共用：发出去，返回响应 JSON。
+   * @private
+   * @param {string} method
+   * @param {string} path
+   * @param {string} json
+   * @param {{ compress?: boolean }} [options]
+   * @returns {Promise<any>}
+   */
+  async _sendEncrypted(method, path, json, { compress } = {}) {
+    return this._readJson(await this._send(`${this._baseUrl}${path}`, {
+      method,
+      json,
+      compress,
+      headers: this._withServerToken({
+        'X-User-Id': this._userId,
+        'X-Encryption-Version': '1'
+      })
+    }));
+  }
+
+  /**
+   * 加密响应的读接口共用：取回来并把 `data` 解开。
+   * @private
+   * @param {string} path
+   * @returns {Promise<any>}
+   */
+  async _readEncrypted(path) {
+    const json = await this._readJson(await this._send(`${this._baseUrl}${path}`, {
+      method: 'GET',
+      headers: this._withServerToken({
+        'X-User-Id': this._userId,
+        'X-Response-Encrypted': 'true',
+        'X-Encryption-Version': '1'
+      })
+    }));
+    if (!json?.success || json?.encrypted !== true) return json;
+
+    return {
+      success: true,
+      encrypted: true,
+      version: json.version || 1,
+      data: await this._decrypt(json.data)
+    };
   }
 
   // ─── Transport helpers (shared by sendInstant / consumeInstantStream / deliver) ─
@@ -2245,55 +2612,44 @@ export class ReiClient {
   // ─── Crypto helpers (Web Crypto API) ────────────────────────────
 
   /**
-   * Encrypt plaintext with AES-256-GCM.
+   * Encrypt plaintext with AES-256-GCM. 产出固定不压缩（instant 线的接收端不一定会解压）。
    * @private
    * @param {string} plaintext
-   * @returns {Promise<{ iv: string, authTag: string, encryptedData: string }>}
+   * @returns {Promise<EncryptedEnvelope>}
    */
   async _encrypt(plaintext) {
+    return this._sealBytes(TEXT_ENCODER.encode(plaintext));
+  }
+
+  /**
+   * @private
+   * @param {Uint8Array} bytes - 明文字节，或它的 gzip。
+   * @returns {Promise<EncryptedEnvelope>}
+   */
+  async _sealBytes(bytes) {
     if (!this._userKey) throw new Error('[rei-standard-amsg-client] Not initialised. Call init() first.');
 
     const iv = crypto.getRandomValues(new Uint8Array(12));
     const key = await this._aesKey();
-    const encoded = TEXT_ENCODER.encode(plaintext);
-    const cipherBuf = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, encoded);
+    const cipherBuf = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, bytes);
 
     // Web Crypto appends the 16-byte auth tag at the end of the ciphertext
     const cipherArr = new Uint8Array(cipherBuf);
-    const encryptedData = cipherArr.slice(0, cipherArr.length - 16);
-    const authTag = cipherArr.slice(cipherArr.length - 16);
-
     return {
       iv: this._toBase64(iv),
-      authTag: this._toBase64(authTag),
-      encryptedData: this._toBase64(encryptedData)
+      authTag: this._toBase64(cipherArr.subarray(cipherArr.length - 16)),
+      encryptedData: this._toBase64(cipherArr.subarray(0, cipherArr.length - 16))
     };
   }
 
   /**
    * Decrypt an encrypted API payload.
    * @private
-   * @param {{ iv: string, authTag: string, encryptedData: string }} encryptedPayload
-   * @returns {Promise<Object>}
+   * @param {EncryptedEnvelope} encryptedPayload
+   * @returns {Promise<any>}
    */
   async _decrypt(encryptedPayload) {
-    if (!this._userKey) throw new Error('[rei-standard-amsg-client] Not initialised. Call init() first.');
-
-    const { iv, authTag, encryptedData } = encryptedPayload || {};
-    if (typeof iv !== 'string' || typeof authTag !== 'string' || typeof encryptedData !== 'string') {
-      throw new Error('[rei-standard-amsg-client] Invalid encrypted payload');
-    }
-
-    const ivBytes = this._fromBase64(iv);
-    const authTagBytes = this._fromBase64(authTag);
-    const encryptedBytes = this._fromBase64(encryptedData);
-    const cipherBytes = new Uint8Array(encryptedBytes.length + authTagBytes.length);
-    cipherBytes.set(encryptedBytes);
-    cipherBytes.set(authTagBytes, encryptedBytes.length);
-
-    const key = await this._aesKey();
-    const plainBuffer = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: ivBytes }, key, cipherBytes);
-    return JSON.parse(new TextDecoder().decode(plainBuffer));
+    return this.decryptPayload(encryptedPayload);
   }
 
   /**
@@ -2345,6 +2701,33 @@ function normalizeMaxPayloadBytes(value) {
   return value;
 }
 
+/** @param {false | CompressionConfig | undefined} value */
+function normalizeCompression(value) {
+  const given = value === false ? { envelope: false, http: false } : value || {};
+  const bytes = (name, fallback) => {
+    const limit = given[name] ?? fallback;
+    if (!Number.isSafeInteger(limit) || limit < 0) {
+      throw new TypeError(`[rei-standard-amsg-client] compression.${name} must be a non-negative integer`);
+    }
+    return limit;
+  };
+  if (given.http != null && typeof given.http !== 'boolean') {
+    throw new TypeError('[rei-standard-amsg-client] compression.http must be a boolean when set');
+  }
+  if (given.gzip != null && typeof given.gzip !== 'function') {
+    throw new TypeError('[rei-standard-amsg-client] compression.gzip must be a function');
+  }
+  return {
+    envelope: given.envelope !== false,
+    /** @type {boolean | 'auto'} */
+    http: given.http ?? 'auto',
+    envelopeThresholdBytes: bytes('envelopeThresholdBytes', 1024),
+    httpThresholdBytes: bytes('httpThresholdBytes', 16384),
+    maxDecompressedBytes: bytes('maxDecompressedBytes', 128 * 1024 * 1024),
+    gzip: given.gzip ?? null,
+  };
+}
+
 export {
   MESSAGE_KIND,
   MESSAGE_TYPE,
@@ -2361,4 +2744,4 @@ export {
   isResultPush,
 } from '@rei-standard/amsg-shared';
 
-export { createLatestStateSync, classifyClientStateWrite } from './latest-state-sync.js';
+export { createLatestStateSync, classifyClientStateWrite, hashStateValue } from './latest-state-sync.js';

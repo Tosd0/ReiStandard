@@ -32,7 +32,7 @@
  */
 
 import { deriveUserEncryptionKey, encryptPayload } from '../lib/encryption.js';
-import { requireUserId } from '../lib/request.js';
+import { requireUserId, responseEncryptOptions } from '../lib/request.js';
 import { CHUNK_NAMESPACE_PREFIX } from '../lib/state-chunks.js';
 
 /** 一次最多列几个命名空间（也是 `limit` 的上限）。 */
@@ -80,7 +80,7 @@ export function createClientStateNamespacesHandler(ctx) {
     }));
 
     const userKey = await deriveUserEncryptionKey(userId, masterKey);
-    const encryptedResponse = await encryptPayload({ namespaces, truncated, limit }, userKey);
+    const encryptedResponse = await encryptPayload({ namespaces, truncated, limit }, userKey, responseEncryptOptions(ctx, headers));
     return { status: 200, body: { success: true, encrypted: true, version: 1, data: encryptedResponse } };
   }
 

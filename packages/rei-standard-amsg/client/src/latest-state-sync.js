@@ -11,7 +11,13 @@ import { chunkReasoningByUtf8Bytes } from '@rei-standard/amsg-shared';
  * @property {string} [kind]
  * @property {number} [ownerGeneration]
  */
-/** @typedef {{ entry: StateSyncEntry, status: 'applied'|'conflict'|'rejected'|'unknown'|'failed', error?: Object }} StateWriteOutcome */
+/** 只带内容哈希的条目（`client-state-value-hash`）：其余字段与 StateSyncEntry 同义。
+ * @typedef {Omit<StateSyncEntry, 'value'> & { value?: undefined, valueSha256: string }} StateHashEntry */
+/**
+ * `value-required`：只带哈希发的条目，服务端要完整 `value`，这次什么都没写。
+ * @template {StateSyncEntry|StateHashEntry} [T=StateSyncEntry]
+ * @typedef {{ entry: T, status: 'applied'|'conflict'|'rejected'|'value-required'|'unknown'|'failed', error?: Object }} StateWriteOutcome
+ */
 /** @typedef {{ outcomes: StateWriteOutcome[], pending: StateSyncEntry[], revision: number }} StateSyncReport */
 const identity = (entry) => JSON.stringify([entry.namespace, entry.key]);
 const copy = (value) => JSON.parse(JSON.stringify(value));
@@ -26,11 +32,22 @@ const STATE_CHUNK_BYTES = 200 * 1024;
 const ENVELOPE_BYTES = JSON.stringify({ iv: 'x'.repeat(16), authTag: 'x'.repeat(24), encryptedData: '' }).length;
 const encryptedBodyBytes = (plainBytes) => ENVELOPE_BYTES + 4 * Math.ceil(plainBytes / 3);
 
+/**
+ * `valueSha256` 条目要带的哈希：`value` 的 UTF-8 字节的 SHA-256，小写十六进制。
+ * @param {string} value
+ * @returns {Promise<string>}
+ */
+export async function hashStateValue(value) {
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(value)));
+  return Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
 /** A successful HTTP request is not proof that every entry was written. Unknown
  * or incomplete receipts never authorize clearing a pending value.
- * @param {StateSyncEntry[]} entries
+ * @template {StateSyncEntry|StateHashEntry} [T=StateSyncEntry]
+ * @param {T[]} entries
  * @param {Object} response
- * @returns {StateWriteOutcome[]}
+ * @returns {StateWriteOutcome<T>[]}
  */
 export function classifyClientStateWrite(entries, response) {
   if (response?.success !== true) {
@@ -43,18 +60,21 @@ export function classifyClientStateWrite(entries, response) {
     && (item.namespace === undefined || item.namespace === entry.namespace)
     && (item.key === undefined || item.key === entry.key)));
   const matchedSkipped = entries.map((entry) => skipped.some((item) => item.namespace === entry.namespace && item.key === entry.key));
+  const required = Array.isArray(data.valueRequired) ? data.valueRequired : [];
+  const matchedRequired = entries.map((entry) => required.some((item) => item.namespace === entry.namespace && item.key === entry.key));
   const validCounts = (data.unknown === undefined || data.unknown === 0)
     && Number.isInteger(data.upserted) && data.upserted >= 0
     && Number.isInteger(data.skipped) && data.skipped >= 0
     && Number.isInteger(data.deleted ?? 0) && (data.deleted ?? 0) >= 0
     && matchedRejected.filter(Boolean).length === rejected.length
-    && matchedSkipped.filter(Boolean).length === data.skipped;
+    && matchedSkipped.filter(Boolean).length === data.skipped
+    && matchedRequired.filter(Boolean).length === required.length;
   const completeLogical = validCounts
-    && data.upserted + (data.deleted ?? 0) + data.skipped + rejected.length === entries.length;
+    && data.upserted + (data.deleted ?? 0) + data.skipped + rejected.length + required.length === entries.length;
   // Older servers may return physical row totals. Only an exact, all-written
   // receipt proves success; partial counts cannot identify the affected roots.
   let completePhysical = false;
-  if (!completeLogical && validCounts && data.skipped === 0 && skipped.length === 0) {
+  if (!completeLogical && validCounts && data.skipped === 0 && skipped.length === 0 && required.length === 0) {
     const accepted = entries.filter((_, index) => !matchedRejected[index]);
     const physicalRows = accepted.reduce((count, entry) => count + (entry.value === null ? 0
       : encoder.encode(entry.value).length <= STATE_CHUNK_BYTES ? 1
@@ -65,6 +85,7 @@ export function classifyClientStateWrite(entries, response) {
   const complete = completeLogical || completePhysical;
   return entries.map((entry, index) => {
     if (matchedRejected[index]) return { entry, status: 'rejected', error: matchedRejected[index] };
+    if (matchedRequired[index]) return { entry, status: 'value-required' };
     if (matchedSkipped[index]) return { entry, status: 'conflict' };
     return { entry, status: complete ? 'applied' : 'unknown' };
   });

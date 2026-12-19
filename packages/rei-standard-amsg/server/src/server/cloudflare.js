@@ -54,8 +54,12 @@ export {
 export { isValidTimeZoneId, advanceOccurrence, nextFutureOccurrence, planNextOccurrence } from './lib/recurrence.js';
 // 请求正文的读取口（`Content-Encoding: gzip` 在这一步还原）。自己包路由的宿主
 // 用它代替 `await request.text()`，压缩请求体就跟这个 Worker 一样自动认。
-export { readRequestBody, DEFAULT_MAX_REQUEST_BODY_BYTES } from './lib/request.js';
+// 加密响应要不要压，用 acceptsGzipEnvelope(headers) 问一声：
+// encryptPayload(data, key, { gzip: acceptsGzipEnvelope(headers) })。明文超过
+// DEFAULT_MAX_RESPONSE_GZIP_BYTES 的不压，传 gzipMaxBytes 调。
+export { readRequestBody, acceptsGzipEnvelope, DEFAULT_MAX_REQUEST_BODY_BYTES } from './lib/request.js';
 export {
+  DEFAULT_MAX_RESPONSE_GZIP_BYTES,
   deriveUserEncryptionKey,
   decryptPayload,
   encryptPayload,

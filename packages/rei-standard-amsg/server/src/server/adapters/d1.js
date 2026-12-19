@@ -107,6 +107,14 @@ function chunkForBoundParams(values, fixedParams) {
 // ESCAPE 子句。用 startsWith 就没有这层坑。
 const INTERNAL_TABLE_PREFIXES = ['sqlite_', '_cf_'];
 
+/**
+ * 「client_state 还没有 value_hash 这一列」的报错。列是后加的，已部署的表在跑过
+ * initSchema() 之前没有它；SELECT / UPDATE 与 INSERT 的措辞不同，两种都认。
+ */
+function isMissingValueHashColumn(error) {
+  return /(no such column|has no column named)\b.*\bvalue_hash\b/i.test(error?.message || '');
+}
+
 function isInternalTableName(name) {
   return INTERNAL_TABLE_PREFIXES.some((prefix) => name.startsWith(prefix));
 }
@@ -116,6 +124,13 @@ export class D1Adapter {
   constructor(db) {
     /** @private */
     this._db = db;
+    /**
+     * 支持「保留 value」的写入（entries[i].keepValue）和带标签的时间戳查询，
+     * `PUT /client-state` 才会走只带哈希的条目那条路。见 adapters/interface.js。
+     */
+    this.clientStateValueHash = true;
+    /** @private 表还没补 value_hash 列：写入直接用不带这一列的语句，不必每次先失败一回。 */
+    this._valueHashColumnMissing = false;
   }
 
   /** @private */
@@ -671,6 +686,7 @@ export class D1Adapter {
   }
 
   async initSchema() {
+    this._valueHashColumnMissing = false;
     await this._db.prepare(SQLITE_TABLE_SQL).run();
     await this._db.prepare(CLIENT_STATE_TABLE_SQL).run();
     await this._db.prepare(PUSH_SUBSCRIPTION_TABLE_SQL).run();
@@ -1183,8 +1199,18 @@ export class D1Adapter {
    * window. Bindings without batch() (e.g. the sqlite test shim, custom
    * adapters) fall back to a sequential loop.
    *
+   * `value_hash` 跟着 value 一起写：没给 `valueHash` 就写 NULL，等于清掉旧标签，
+   * 标签永远不会指着别的内容。表还没补这一列时退回不带它的语句重跑一次（batch 是
+   * 事务，失败的那次整体回滚，重跑是干净的），写入照常，只是没有标签。
+   *
+   * 带 `keepValue` 的 entry 不写 value，只推进时间戳（只带哈希的条目命中时用，见
+   * lib/client-state-store.js）。`keepValue` 是调用方查到的那一行的样子：
+   * `updatedAt`、`valueHash`，分块值再加 `chunkNamespace` / `chunkKeyPrefix` /
+   * `chunkCount`。查完到写之间那一行被改写、删除，或者切片少了，都不生效，对应的
+   * outcomes 是 false。
+   *
    * @param {string} userId
-   * @param {Array<{ namespace: string, key: string, value: string, updatedAt: number }>} entries
+   * @param {Array<{ namespace: string, key: string, value?: string, updatedAt: number, valueHash?: string|null, keepValue?: { updatedAt: number, valueHash: string, chunkNamespace?: string, chunkKeyPrefix?: string, chunkCount?: number } }>} entries
    * @param {Array<{ namespace: string, key?: string, keyPrefix?: string, updatedAt: number }>} [cleanups]
    * @param {number} [now] - 服务端当前时刻（epoch 毫秒），判定「这行来自未来」用的
    *   就是它。调用方（lib/client-state-store.js）传下来，测试可以钉住一个假时钟；
@@ -1196,6 +1222,19 @@ export class D1Adapter {
    *   （库里那行更新，删除被条件写拦下）；前缀形态不探测，回 `null`。
    */
   async upsertClientState(userId, entries, cleanups = [], now = Date.now(), cloudGuard = null) {
+    if (!this._valueHashColumnMissing) {
+      try {
+        return await this._writeClientState(userId, entries, cleanups, now, cloudGuard, true);
+      } catch (error) {
+        if (!isMissingValueHashColumn(error)) throw error;
+        this._valueHashColumnMissing = true;
+      }
+    }
+    return this._writeClientState(userId, entries, cleanups, now, cloudGuard, false);
+  }
+
+  /** @private upsertClientState 的本体；`withHash: false` = 表没有 value_hash 列。 */
+  async _writeClientState(userId, entries, cleanups, now, cloudGuard, withHash) {
     // 条件写的第二个分支 `client_state.updated_at > ?`（? = 服务端当前时刻）是
     // 时钟跑偏的解锁口：库里那行标着一个还没到的时刻，它就不是可信的比较基准，
     // 这次写入直接放行。注意这里不去钳制调用方给的时间戳（改写成
@@ -1203,11 +1242,11 @@ export class D1Adapter {
     // 或单调递增版本号」两种语义，钳制会把后者压坏；改写调用方给的值也更侵入。
     // 放行脏行已经够解开死锁：一次正常写入就把 updated_at 拉回现实，之后自愈。
     const UPSERT_SQL =
-      `INSERT INTO client_state (user_id, namespace, key, value, updated_at)
-       VALUES (?, ?, ?, ?, ?)
+      `INSERT INTO client_state (user_id, namespace, key, value, updated_at${withHash ? ', value_hash' : ''})
+       VALUES (?, ?, ?, ?, ?${withHash ? ', ?' : ''})
        ON CONFLICT (user_id, namespace, key) DO UPDATE SET
          value = excluded.value,
-         updated_at = excluded.updated_at
+         updated_at = excluded.updated_at${withHash ? ',\n         value_hash = excluded.value_hash' : ''}
        WHERE excluded.updated_at >= client_state.updated_at
           OR client_state.updated_at > ?`;
     // 前缀匹配走字典序范围（`key >= prefix AND key < 上界`），不用 LIKE：
@@ -1239,9 +1278,32 @@ export class D1Adapter {
       `SELECT COUNT(*) AS n FROM client_state
        WHERE user_id = ? AND namespace = ? AND key = ?`;
 
-    // 每行都是一条独立的 prepare（不是把多行拼进一条语句），加上 now 之后单条
-    // 最多 6 个绑定参数，离 D1 单条语句 100 个参数的上限很远。
-    // 顺序：cleanups（精确 key 的每条后面跟一条探针）→ entries 的 upsert。
+    // 「保留 value」的推进。根行必须还是调用方查到的那一行（时间戳和标签都没变），
+    // 并且过得了和 upsert 同一条 last-write-wins。分块值的切片排在根行前面改，用
+    // EXISTS 带上根行的那组条件：不能靠 changes() 看相邻语句的结果，_cloudBatch
+    // 会往语句之间插归属元数据的写入。
+    const KEEP_ROOT_WHERE =
+      `r.user_id = ? AND r.namespace = ? AND r.key = ?
+         AND r.updated_at = ? AND r.value_hash = ?
+         AND (? >= r.updated_at OR r.updated_at > ?)`;
+    // 切片可能在查完之后被 TTL 清理删掉一部分（它按行数分批删，根行还在）。两条语句
+    // 都数一遍切片够不够：切片那条数旧时间戳下的，不够就一片都不动——推到新时间戳的
+    // 残片，别的写入方拿较旧的时间戳既清不掉也盖不掉；根行那条数刚推到新时间戳的，
+    // 免得把读不出来的值报成「没变」。
+    const ENOUGH_CHUNKS =
+      `(SELECT COUNT(*) FROM client_state c
+        WHERE c.user_id = ? AND c.namespace = ? AND c.key >= ? AND c.key < ? AND c.updated_at = ?) >= ?`;
+    const KEEP_CHUNKS_SQL =
+      `UPDATE client_state SET updated_at = ?
+       WHERE user_id = ? AND namespace = ? AND key >= ? AND key < ? AND updated_at = ?
+         AND EXISTS (SELECT 1 FROM client_state r WHERE ${KEEP_ROOT_WHERE})
+         AND ${ENOUGH_CHUNKS}`;
+    const KEEP_ROOT_SQL = `UPDATE client_state AS r SET updated_at = ? WHERE ${KEEP_ROOT_WHERE}`;
+    const KEEP_CHUNKED_ROOT_SQL = `${KEEP_ROOT_SQL} AND ${ENOUGH_CHUNKS}`;
+
+    // 每行都是一条独立的 prepare（不是把多行拼进一条语句），单条最多二十来个绑定
+    // 参数，离 D1 单条语句 100 个参数的上限很远。
+    // 顺序：cleanups（精确 key 的每条后面跟一条探针）→ entries 的写入。
     const statements = [];
     const metadata = new Map();
     /** cleanups[i] 的探针在 results 里的下标；前缀形态没有探针，记 null。 */
@@ -1262,22 +1324,41 @@ export class D1Adapter {
         probeIndexes.push(null);
       }
     }
-    const upsertStart = statements.length;
+    /** entries[i] 的结局看哪条语句；null = 没发语句（没有标签列，保留不了）。 */
+    const entryIndexes = [];
     for (const entry of entries) {
-      statements.push(
-        this._db.prepare(UPSERT_SQL).bind(userId, entry.namespace, entry.key, entry.value, entry.updatedAt, now)
-      );
+      const keep = entry.keepValue;
+      if (keep && !withHash) {
+        entryIndexes.push(null);
+        continue;
+      }
+      if (keep) {
+        const root = [userId, entry.namespace, entry.key, keep.updatedAt, keep.valueHash, entry.updatedAt, now];
+        if (keep.chunkNamespace === undefined) {
+          statements.push(this._db.prepare(KEEP_ROOT_SQL).bind(entry.updatedAt, ...root));
+        } else {
+          const chunks = [userId, keep.chunkNamespace, keep.chunkKeyPrefix, prefixRangeEnd(keep.chunkKeyPrefix)];
+          statements.push(this._db.prepare(KEEP_CHUNKS_SQL)
+            .bind(entry.updatedAt, ...chunks, keep.updatedAt, ...root, ...chunks, keep.updatedAt, keep.chunkCount));
+          statements.push(this._db.prepare(KEEP_CHUNKED_ROOT_SQL)
+            .bind(entry.updatedAt, ...root, ...chunks, entry.updatedAt, keep.chunkCount));
+        }
+      } else {
+        const params = [userId, entry.namespace, entry.key, entry.value, entry.updatedAt];
+        if (withHash) params.push(entry.valueHash ?? null);
+        statements.push(this._db.prepare(UPSERT_SQL).bind(...params, now));
+      }
+      entryIndexes.push(statements.length - 1);
+      metadata.set(statements.length - 1, {
+        key: JSON.stringify(['state', entry.namespace, entry.key]), value: entry.encryptedCloudMetadata,
+        ...(Object.hasOwn(entry,'expectedCloudMetadata') ? {expected:entry.expectedCloudMetadata} : {})
+      });
     }
-
-    entries.forEach((entry,index)=>metadata.set(upsertStart+index, {
-      key: JSON.stringify(['state', entry.namespace, entry.key]), value: entry.encryptedCloudMetadata,
-      ...(Object.hasOwn(entry,'expectedCloudMetadata') ? {expected:entry.expectedCloudMetadata} : {})
-    }));
     const results = await this._cloudBatch(statements, userId,
       [cloudGuard, ...entries.map((entry) => entry.cloudGuard), ...cleanups.map((entry) => entry.cloudGuard)], metadata);
 
     // cleanup 与探针不计入 upserted/skipped/outcomes，只看 entries 对应的语句。
-    const outcomes = results.slice(upsertStart).map((res) => res.meta.changes > 0);
+    const outcomes = entryIndexes.map((index) => index !== null && results[index].meta.changes > 0);
     let upserted = 0;
     let skipped = 0;
     for (const wrote of outcomes) {
@@ -1373,25 +1454,45 @@ export class D1Adapter {
    *   - `keyPrefixes`：每个前缀名下的全部行，只回 key 和 updated_at（取大值的
    *     切片行用）。前缀走字典序范围，不用 LIKE，理由同 upsertClientState。
    *
+   * `withHash: true`（比对内容标签用）时，`keys` 多回 `value_hash`，`keyPrefixes`
+   * 多回 `value_prefix`（前 32 个字符，即密文的 iv）。表还没补 value_hash 列时照
+   * 不带它的样子返回，调用方按「没有标签」处理。
+   *
    * keys 多时按 D1 单条语句 100 个绑定参数的上限切成几条 IN（见
    * chunkForBoundParams）；前缀每个一条语句。多条语句放进一次 batch()，一个来回。
    *
    * @param {string} userId
    * @param {string} namespace
-   * @param {{ keys?: string[], keyPrefixes?: string[] }} selector
-   * @returns {Promise<Array<{ key: string, updated_at: number, value_prefix?: string }>>}
+   * @param {{ keys?: string[], keyPrefixes?: string[], withHash?: boolean }} selector
+   * @returns {Promise<Array<{ key: string, updated_at: number, value_prefix?: string, value_hash?: string|null }>>}
    */
-  async getClientStateStamps(userId, namespace, { keys, keyPrefixes } = {}) {
+  async getClientStateStamps(userId, namespace, { keys, keyPrefixes, withHash = false } = {}) {
+    if (keys && withHash) {
+      try {
+        const rows = await this._clientStateStamps(userId, namespace, { keys, withHash });
+        this._valueHashColumnMissing = false;
+        return rows;
+      } catch (error) {
+        if (!isMissingValueHashColumn(error)) throw error;
+        this._valueHashColumnMissing = true;
+        return this._clientStateStamps(userId, namespace, { keys });
+      }
+    }
+    return this._clientStateStamps(userId, namespace, { keys, keyPrefixes, withHash });
+  }
+
+  /** @private getClientStateStamps 的本体 */
+  _clientStateStamps(userId, namespace, { keys, keyPrefixes, withHash }) {
     return this._allStatements(keys
       ? this._prepareInClauseStatements(
-        (placeholders) => `SELECT key, updated_at, substr(value, 1, 64) AS value_prefix
+        (placeholders) => `SELECT key, updated_at, substr(value, 1, 64) AS value_prefix${withHash ? ', value_hash' : ''}
           FROM client_state
           WHERE user_id = ? AND namespace = ? AND key IN (${placeholders})`,
         [userId, namespace],
         keys
       )
       : (keyPrefixes || []).map((prefix) => this._db.prepare(
-        `SELECT key, updated_at FROM client_state
+        `SELECT key, updated_at${withHash ? ', substr(value, 1, 32) AS value_prefix' : ''} FROM client_state
          WHERE user_id = ? AND namespace = ? AND key >= ? AND key < ?`
       ).bind(userId, namespace, prefix, prefixRangeEnd(prefix))));
   }

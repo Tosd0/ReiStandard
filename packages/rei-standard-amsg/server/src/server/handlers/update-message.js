@@ -6,7 +6,7 @@
  */
 
 import { deriveUserEncryptionKey, decryptPayload, encryptForStorage, decryptFromStorage } from '../lib/encryption.js';
-import { getHeader, isPlainObject, parseEncryptedBody, requireUserId } from '../lib/request.js';
+import { bodyTooLargeResponse, getHeader, isPlainObject, parseEncryptedBody, requireUserId } from '../lib/request.js';
 import { isFutureTimestamp, isValidISO8601, isValidTimeZoneId, validateLlmMessagesArray, validateSplitPattern, validateAvatarUrl, validateTaskPayloadSize, taskPayloadByteLength } from '../lib/validation.js';
 import { supportsLlmCredentialsStore, findMissingCredIds, validateCredRefs, hasChatCredRef } from '../lib/llm-credentials-store.js';
 
@@ -64,8 +64,10 @@ export function createUpdateMessageHandler(ctx) {
     let updates;
 
     try {
-      updates = await decryptPayload(encryptedBody, userKey);
-    } catch (_error) {
+      updates = await decryptPayload(encryptedBody, userKey, { maxBytes: ctx.maxRequestBodyBytes });
+    } catch (error) {
+      const tooLarge = bodyTooLargeResponse(error);
+      if (tooLarge) return tooLarge;
       return { status: 400, body: { success: false, error: { code: 'DECRYPTION_FAILED', message: '请求体解密失败' } } };
     }
 

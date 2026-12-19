@@ -26,7 +26,7 @@
  */
 
 import { deriveUserEncryptionKey, decryptPayload, encryptPayload, decryptFromStorage } from '../lib/encryption.js';
-import { getHeader, isPlainObject, parseEncryptedBody, requireUserId } from '../lib/request.js';
+import { bodyTooLargeResponse, getHeader, isPlainObject, parseEncryptedBody, requireUserId, responseEncryptOptions } from '../lib/request.js';
 
 // 一页最多拉多少条。outbox 存的是最近四周内的推送（更老的被 tick 清理），
 // 100 已经远超一次补收的正常规模。
@@ -103,7 +103,7 @@ export function createOutboxHandler(ctx) {
       // 按「捞满一页」判断还有没有下一页；解密失败被跳过的行不影响游标推进。
       hasMore: rows.length === limit,
     };
-    const encryptedResponse = await encryptPayload(data, userKey);
+    const encryptedResponse = await encryptPayload(data, userKey, responseEncryptOptions(ctx, headers));
     return { status: 200, body: { success: true, encrypted: true, version: 1, data: encryptedResponse } };
   }
 
@@ -128,8 +128,10 @@ export function createOutboxHandler(ctx) {
     const userKey = await deriveUserEncryptionKey(userId, masterKey);
     let payload;
     try {
-      payload = await decryptPayload(parsedBody.data, userKey);
+      payload = await decryptPayload(parsedBody.data, userKey, { maxBytes: ctx.maxRequestBodyBytes });
     } catch (error) {
+      const tooLarge = bodyTooLargeResponse(error);
+      if (tooLarge) return tooLarge;
       if (error instanceof SyntaxError) {
         return err(400, 'INVALID_PAYLOAD_FORMAT', '解密后的数据不是有效 JSON');
       }
@@ -187,8 +189,10 @@ export function createOutboxHandler(ctx) {
     const userKey = await deriveUserEncryptionKey(userId, masterKey);
     let payload;
     try {
-      payload = await decryptPayload(parsedBody.data, userKey);
+      payload = await decryptPayload(parsedBody.data, userKey, { maxBytes: ctx.maxRequestBodyBytes });
     } catch (error) {
+      const tooLarge = bodyTooLargeResponse(error);
+      if (tooLarge) return tooLarge;
       if (error instanceof SyntaxError) {
         return err(400, 'INVALID_PAYLOAD_FORMAT', '解密后的数据不是有效 JSON');
       }

@@ -125,7 +125,7 @@
  *   （adapters/schema.js，100）条，积压多的话后面几跳接着清。
  * @property {(uuid: string, userId: string) => Promise<string|null>} getTaskStatus
  *   Return the status string of a task (used to distinguish 404 from 409).
- * @property {(userId: string, entries: Array<{namespace: string, key: string, value: string, updatedAt: number}>, cleanups?: Array<{namespace: string, key?: string, keyPrefix?: string, updatedAt: number}>, now?: number) => Promise<{upserted: number, skipped: number, outcomes?: boolean[], cleanupOutcomes?: Array<boolean|null>}>} [upsertClientState]
+ * @property {(userId: string, entries: Array<{namespace: string, key: string, value?: string, updatedAt: number, valueHash?: string|null, keepValue?: {updatedAt: number, valueHash: string, chunkNamespace?: string, chunkKeyPrefix?: string, chunkCount?: number}}>, cleanups?: Array<{namespace: string, key?: string, keyPrefix?: string, updatedAt: number}>, now?: number) => Promise<{upserted: number, skipped: number, outcomes?: boolean[], cleanupOutcomes?: Array<boolean|null>}>} [upsertClientState]
  *   (optional; single-user/D1 only) Batch upsert of client state, last-write-wins on updatedAt.
  *   `cleanups` 先于 upsert 在同一事务里删旧行，两种形态：带 `keyPrefix` 的按 key 前缀删（清理大值
  *   旧写入留下的切片行，见 lib/state-chunks.js），带 `key` 的删这一个 key（删整条状态；前缀会连带
@@ -138,6 +138,16 @@
  *   `cleanupOutcomes`（可选）逐条报告 cleanups[i] 的结局：精确 key 形态回 `true`（这个 key 的行已不在——
  *   删掉了或本来就没有）/ `false`（行还在，库里那行更新、删除被条件写拦下）；前缀形态回 `null`。
  *   调用方靠它把被拦下的删除计入 skippedEntries；缺席时删除一律按「已删」计。
+ *   `valueHash` 与 `keepValue` 只会传给声明了 `clientStateValueHash` 的 adapter，见下。
+ * @property {boolean} [clientStateValueHash]
+ *   （可选；单用户/D1）声明支持 `PUT /client-state` 里只带 `valueSha256` 的条目。不声明 →
+ *   这种条目一律要求带完整 value 重发，别的行为不变。声明了就要做到三件事：
+ *   ① 根行存得下 `valueHash`（不透明字符串），覆盖 value 时一并覆盖，没给就清成空；
+ *   ② `getClientStateStamps` 认 `withHash`；
+ *   ③ `upsertClientState` 认带 `keepValue` 的 entry：不写 value，根行的时间戳与标签仍等于
+ *   `keepValue` 里的、且过得了 last-write-wins 时，把根行和 `chunkKeyPrefix` 名下同戳的切片
+ *   行（要够 `chunkCount` 行）一起推进到 `updatedAt`，与同一次调用的其他写入同一个事务；
+ *   生没生效如实报在 `outcomes[i]`（这时 `outcomes` 必须返回）。
  * @property {(userId: string, namespace: string, options?: { key?: string, keyPrefix?: string, keys?: string[], keyPrefixes?: string[] }) => Promise<Array<{namespace: string, key: string, value: string, updated_at: number}>>} [getClientState]
  *   (optional; single-user/D1 only) All entries of one namespace; values still encrypted.
  *   选法最多一种：`key` 精确一个、`keyPrefix` 一个前缀名下全部、`keys` 精确多个、`keyPrefixes`
@@ -160,10 +170,11 @@
  *   调用方传的是「原命名空间 + 它的切片保留命名空间」两个：只删前者会把大值的切片
  *   行留成孤儿。返回删掉的行数合计。不实现 → `DELETE /client-state?namespace=` 返回
  *   501（不带 namespace 的整表全清仍走 clearClientState，不受影响）。
- * @property {(userId: string, namespace: string, selector: { keys?: string[], keyPrefixes?: string[] }) => Promise<Array<{ key: string, updated_at: number, value_prefix?: string }>>} [getClientStateStamps]
+ * @property {(userId: string, namespace: string, selector: { keys?: string[], keyPrefixes?: string[], withHash?: boolean }) => Promise<Array<{ key: string, updated_at: number, value_prefix?: string, value_hash?: string|null }>>} [getClientStateStamps]
  *   （可选；单用户/D1）只取时间戳、不读 value 本体。`keys` 精确匹配，回 `value_prefix`
  *   （value 前 64 个字符，够认出分块根行的 marker）；`keyPrefixes` 取每个前缀名下的全部
- *   行，只回 key 与 updated_at。不实现 → `POST /client-state/presence` 返回 501。
+ *   行，只回 key 与 updated_at。`withHash` 只会传给声明了 `clientStateValueHash` 的 adapter：
+ *   `keys` 另回 `value_hash`，`keyPrefixes` 另回 `value_prefix`（前 32 个字符就够）。不实现 → `POST /client-state/presence` 返回 501。
  * @property {(userId: string, targets: Array<{ namespace: string, key: string, updatedAt: number, chunkNamespace?: string, chunkKeyPrefix?: string }>, now: number) => Promise<boolean[]>} [touchClientState]
  *   （可选；单用户/D1）续期：把 updated_at 仍等于 `updatedAt` 的根行改成 `now`；带
  *   `chunkNamespace` 的，根行改到了才把 `chunkKeyPrefix` 名下同戳的切片行一起改。全部在

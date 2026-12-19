@@ -85,6 +85,9 @@
  * lib/request.js）。客户端把大 body 压了再传能省下几倍传输量，两边都不用改
  * 端点。解压后的字节上限默认 32MB，config 的 `maxRequestBodyBytes` 可调。
  *
+ * 客户端在 `X-Response-Encrypted` 里声明收 gzip 时，加密响应压缩后再发。明文超过
+ * config 的 `maxResponseGzipBytes`（默认 256KB，`0` = 一律不压）的不压，省 CPU。
+ *
  * client_state 默认不过期。config 里配 `clientStateTtl`（`{ 命名空间: 天数 }`）
  * 之后，cron 每跳顺手把这些命名空间下超过天数没更新的条目清掉——放旁路大内容
  * 的命名空间用得上，见 lib/run-tick.js。
@@ -144,7 +147,8 @@ function jsonResponse(status, body, extraHeaders) {
 // 导出：在这个 worker 外面再包一层路由的宿主（自己的 fetch 里先答 OPTIONS）
 // 直接 import 这一份，别手抄——两处手抄的列表迟早对不上，preflight 一挂整个
 // 部署看起来就像离线。
-// Content-Encoding 不是 amsg-client 发的，是给宿主压缩大请求体用的（见 readRequestBody）。
+// Content-Encoding 是请求体压缩（`gzip`）用的，amsg-client 和宿主自己发的请求都可能带
+// （见 readRequestBody）。
 export const CORS_ALLOW_HEADERS =
   'Content-Type, Content-Encoding, X-User-Id, X-Payload-Encrypted, X-Encryption-Version, X-Response-Encrypted, X-Client-Token';
 export const CORS_ALLOW_METHODS = 'GET, POST, PUT, DELETE, OPTIONS';

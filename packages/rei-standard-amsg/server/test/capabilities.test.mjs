@@ -77,6 +77,9 @@ const EXPECTED_FEATURES = [
   'agentic-tool-allowlist',
   'attachments',
   'instant-background',
+  'envelope-gzip',
+  'get-message-without-metadata',
+  'client-state-value-hash',
 ];
 
 function makeWorker(extra = {}) {

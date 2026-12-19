@@ -147,7 +147,11 @@ export function createCloudGuardedAdapter(
   const methods = new Map();
   const keyFor = (userId) => deriveUserEncryptionKey(userId, masterKey);
   const metadataFor = async (userId, input, explicit, userKey) => {
-    const resolved = await resolveMetadata(resolveOwner, input, explicit);
+    // 「保留 value」的行（adapters/d1.js 的 keepValue）没有明文可以给宿主分类，不调
+    // resolveOwner，归属只看条目显式带的和已存的记录。只认 state：别的类型的 explicit
+    // 是客户端发来的 payload，里面写什么字段都不该绕过宿主的归属判定。
+    const keepsValue = input.type === 'state' && Boolean(explicit?.keepValue);
+    const resolved = await resolveMetadata(keepsValue ? null : resolveOwner, input, explicit);
     const resourceKey =
       input.type === 'state'
         ? ['state', input.namespace, input.key]
@@ -177,6 +181,9 @@ export function createCloudGuardedAdapter(
           resolved.owner ??= previous.owner;
           resolved.kind ??= previous.kind;
         }
+        // 共享资源存的是 { owner: null, kind }，上面那段不管它。没有宿主重新分类，
+        // kind 得从旧记录带过来，不然这次写入会把它抹成 null。
+        if (keepsValue) resolved.kind ??= previous?.kind ?? null;
       }
     }
     const inheritsOwner = input.type === 'task' || input.type === 'outbox';

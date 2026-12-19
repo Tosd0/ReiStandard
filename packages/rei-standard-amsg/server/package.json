@@ -56,6 +56,8 @@
   },
   "devDependencies": {
     "@neondatabase/serverless": "^1.0.2",
+    "amsg-client-released": "npm:@rei-standard/amsg-client@2.11.0",
+    "amsg-server-released": "npm:@rei-standard/amsg-server@4.0.0",
     "better-sqlite3": "^12.11.1",
     "pg": "^8.18.0",
     "tsup": "^8.0.0",

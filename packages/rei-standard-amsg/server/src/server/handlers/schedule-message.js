@@ -8,7 +8,7 @@
 import { randomUUID } from '../lib/webcrypto-utils.js';
 import { deriveUserEncryptionKey, decryptPayload, encryptForStorage } from '../lib/encryption.js';
 import { isUniqueViolation } from '../lib/db-errors.js';
-import { getHeader, isPlainObject, parseEncryptedBody, requireUserId } from '../lib/request.js';
+import { bodyTooLargeResponse, getHeader, isPlainObject, parseEncryptedBody, requireUserId } from '../lib/request.js';
 import { validateScheduleMessagePayload, validateTaskPayloadSize } from '../lib/validation.js';
 import { supportsPushSubscriptionStore } from '../lib/push-subscription-store.js';
 import { supportsLlmCredentialsStore, findMissingCredIds } from '../lib/llm-credentials-store.js';
@@ -71,8 +71,10 @@ export function createScheduleMessageHandler(ctx) {
 
     let payload;
     try {
-      payload = await decryptPayload(encryptedBody, userKey);
+      payload = await decryptPayload(encryptedBody, userKey, { maxBytes: ctx.maxRequestBodyBytes });
     } catch (error) {
+      const tooLarge = bodyTooLargeResponse(error);
+      if (tooLarge) return tooLarge;
       if (error instanceof SyntaxError) {
         return { status: 400, body: { success: false, error: { code: 'INVALID_PAYLOAD_FORMAT', message: '解密后的数据不是有效 JSON' } } };
       }

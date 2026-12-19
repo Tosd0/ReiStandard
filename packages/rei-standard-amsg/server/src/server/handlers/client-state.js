@@ -19,7 +19,11 @@
  *                                        同一套 last-write-wins；删掉的条数在
  *                                        data.deleted。配了 clientStateQuota 的命名
  *                                        空间写完超限时淘汰最久没用的条目，条数在
- *                                        data.evicted）
+ *                                        data.evicted。entry 可以不带 value、只带
+ *                                        valueSha256：库里内容一致就只推进时间戳，
+ *                                        条数在 data.unchanged；对不上的在
+ *                                        data.valueRequired 里点名，要带完整 value
+ *                                        重发）
  *   GET    /client-state?namespace=<ns>  one namespace's entries (decrypted, response re-encrypted)
  *                                        （密文解不开的 key 不进 entries，列在
  *                                        undecryptable: [{ key, updatedAt, code }]）
@@ -46,7 +50,7 @@
  */
 
 import { deriveUserEncryptionKey, decryptPayload, encryptPayload, decryptFromStorage } from '../lib/encryption.js';
-import { getHeader, isPlainObject, parseEncryptedBody, requireUserId } from '../lib/request.js';
+import { bodyTooLargeResponse, getHeader, isPlainObject, parseEncryptedBody, requireUserId, responseEncryptOptions } from '../lib/request.js';
 import {
   STATE_CHUNK_SLICE_BYTES,
   DEFAULT_MAX_STATE_VALUE_BYTES,
@@ -62,6 +66,7 @@ import {
   stateValueBytes,
   writeClientStateEntries,
   queryClientStatePresence,
+  STATE_VALUE_SHA256_RE,
   planClientStateQuota,
   findOversizeQuotaNamespaces,
 } from '../lib/client-state-store.js';
@@ -114,7 +119,12 @@ function validateEntry(entry, index, maxValueBytes) {
   // value 两种形态：字符串 = 覆盖写；null = 删掉这个 key（与 hook 侧 ctx.writeState
   // 同一个语义，落库共用 lib/client-state-store.js）。别的类型一律拒。null 没有
   // 内容，大小校验与加密都不适用。
-  if (entry.value !== null && typeof entry.value !== 'string') {
+  // 不带 value、带 valueSha256 = 只带哈希，内容没变就不用重传（同一个 store）。
+  const hashOnly = entry.value === undefined && typeof entry.valueSha256 === 'string';
+  if (hashOnly && !STATE_VALUE_SHA256_RE.test(entry.valueSha256)) {
+    return rejectEntry(entry, index, 'INVALID_STATE_VALUE_HASH', `entries[${index}].valueSha256 必须是 value 的 UTF-8 字节的 SHA-256（64 位小写十六进制）`);
+  }
+  if (!hashOnly && entry.value !== null && typeof entry.value !== 'string') {
     return rejectEntry(entry, index, 'INVALID_STATE_VALUE', `entries[${index}].value 必须是字符串（宿主自行序列化），或 null 表示删除`);
   }
   if (typeof entry.value === 'string') {
@@ -172,8 +182,10 @@ async function openEncryptedRequest(ctx, headers, body) {
   const userKey = await deriveUserEncryptionKey(userId, masterKey);
   let payload;
   try {
-    payload = await decryptPayload(parsedBody.data, userKey);
+    payload = await decryptPayload(parsedBody.data, userKey, { maxBytes: ctx.maxRequestBodyBytes });
   } catch (error) {
+    const tooLarge = bodyTooLargeResponse(error);
+    if (tooLarge) return { error: tooLarge };
     if (error instanceof SyntaxError) {
       return { error: err(400, 'INVALID_PAYLOAD_FORMAT', '解密后的数据不是有效 JSON') };
     }
@@ -237,7 +249,7 @@ export function createClientStateHandler(ctx) {
 
     // 落库（加密 + 大值分块 + 旧切片清理 + value:null 的删除）与 hook 的
     // ctx.writeState() 共用 lib/client-state-store.js。
-    const { upserted, skipped, deleted, evicted, skippedEntries, unknown } = await writeClientStateEntries({
+    const { upserted, skipped, deleted, evicted, skippedEntries, unknown, unchanged, valueRequired } = await writeClientStateEntries({
       db, userId, userKey, entries: accepted, quota: ctx.clientStateQuota,
     });
 
@@ -251,6 +263,10 @@ export function createClientStateHandler(ctx) {
     // 方要靠它区分「写进去了」和「库里已有更新的数据、这次被忽略」。删除被
     // 拦下的也在这里（库里那行比这次的 updatedAt 新，行留着没删）。
     if (skippedEntries.length > 0) data.skippedEntries = skippedEntries;
+    // 只带哈希的条目：命中的已算进 upserted，这里另报几条没重写 value；对不上的逐条
+    // 点名，等调用方带完整 value 重发（这一次什么都没写）。
+    if (unchanged > 0) data.unchanged = unchanged;
+    if (valueRequired) data.valueRequired = valueRequired;
     if (rejected.length > 0) data.rejected = rejected;
     return { status: 200, body: { success: true, data } };
   }
@@ -296,7 +312,7 @@ export function createClientStateHandler(ctx) {
       namespace,
       entries: decrypted,
       ...(undecryptable.length > 0 ? { undecryptable } : {})
-    }, userKey);
+    }, userKey, responseEncryptOptions(ctx, headers));
     return { status: 200, body: { success: true, encrypted: true, version: 1, data: encryptedResponse } };
   }
 

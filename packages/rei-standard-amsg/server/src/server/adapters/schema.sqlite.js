@@ -67,6 +67,11 @@ export const SQLITE_MIGRATIONS = [
     name: 'add_lease_token',
     sql: 'ALTER TABLE scheduled_messages ADD COLUMN lease_token TEXT',
     description: 'Lease ownership token (claimTask / renewTaskLease)'
+  },
+  {
+    name: 'add_client_state_value_hash',
+    sql: 'ALTER TABLE client_state ADD COLUMN value_hash TEXT',
+    description: 'Content tag of client_state values (hash-only entries in PUT /client-state)'
   }
 ];
 
@@ -127,6 +132,9 @@ export const SQLITE_INDEXES = [
 // encryptForStorage ciphertext. `updated_at` is a caller-supplied epoch-ms
 // INTEGER (unlike scheduled_messages' ISO TEXT) so conflict resolution
 // compares without parsing. Single-user/SQLite only — no Postgres mirror.
+// `value_hash`（可空）是这一行 value 的内容标签，`PUT /client-state` 靠它判断
+// 「内容没变」而不用重传；怎么算、为什么不是裸哈希见 lib/client-state-store.js
+// 的 stateHashTag。只有根行有，切片行是 NULL。
 export const CLIENT_STATE_TABLE_SQL = `
   CREATE TABLE IF NOT EXISTS client_state (
     user_id TEXT NOT NULL,
@@ -134,6 +142,7 @@ export const CLIENT_STATE_TABLE_SQL = `
     key TEXT NOT NULL,
     value TEXT NOT NULL,
     updated_at INTEGER NOT NULL,
+    value_hash TEXT,
     PRIMARY KEY (user_id, namespace, key)
   )
 `;

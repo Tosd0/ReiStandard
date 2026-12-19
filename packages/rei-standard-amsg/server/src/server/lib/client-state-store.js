@@ -10,6 +10,7 @@
  */
 
 import { encryptForStorage } from './encryption.js';
+import { bytesToHex, hexToBytes, hmacSha256 } from './webcrypto-utils.js';
 import {
   STATE_CHUNK_SLICE_BYTES,
   chunkNamespaceFor,
@@ -33,6 +34,29 @@ export const MAX_KEY_CHARS = 256;
 /** value 的 UTF-8 字节数——各处限额判断用的都是这个口径。 */
 export function stateValueBytes(value) {
   return utf8.encode(value).length;
+}
+
+/** entry 的 `valueSha256`：value 的 UTF-8 字节的 SHA-256，64 位小写十六进制。 */
+export const STATE_VALUE_SHA256_RE = /^[0-9a-f]{64}$/;
+
+/**
+ * 根行 `value_hash` 列里存的内容标签：
+ * HMAC-SHA256(该用户的存储密钥, 'amsg-state-hash:v1:' + valueSha256 + ':' + 密文的 iv)。
+ *
+ * 不存裸哈希，是因为两件事都要它自己失效：
+ *   - 换过主密钥：旧密文已经解不开，不能算「内容没变」。密钥变了标签就对不上。
+ *     带密钥也让落库的列看不出两条内容是否相同。
+ *   - 不认识这一列的旧版本代码改写了 value：它不会更新标签。每次加密 iv 都是新的，
+ *     绑上 iv 之后旧标签自动对不上。
+ *
+ * @param {string} userKey - 该用户的存储密钥（64 位十六进制）
+ * @param {string} valueSha256
+ * @param {string} ciphertext - 第一段密文（单行值是根行的 value，分块值是第 0 片），
+ *   只用到前 32 个字符（iv），所以给前缀也行
+ */
+async function stateHashTag(userKey, valueSha256, ciphertext) {
+  const message = `amsg-state-hash:v1:${valueSha256}:${ciphertext.slice(0, 32)}`;
+  return bytesToHex(await hmacSha256(hexToBytes(userKey), utf8.encode(message)));
 }
 
 /** 已经就「这个 namespace 的 TTL 配得不对」告过警的键（每个只说一次）。 */
@@ -196,6 +220,22 @@ async function enforceClientStateQuota({ db, userId, limits, protectedKeys }) {
 }
 
 /**
+ * 条件写护栏：带 version 的条目按 version 比新旧（见文件头）。
+ *
+ * 钳到服务端当前时刻：调用方报上来的值只在「不超过现在」的范围内可信。设备时钟
+ * 领先时不钳的话，那台设备写下的行会一直压着别人——哪怕它的内容更旧，别人也盖不
+ * 过去，而这个偏差是持续的，不像网络抖动会自己过去。钳完按到达顺序排，更接近真相。
+ *
+ * 这不动正常路径：钳制只在值大于「现在」时才生效，而正常的时间戳都落在过去，
+ * `min` 取的就是原值——慢包后到仍然拿着自己构建时刻那个较小的值，照样被拦，
+ * 「旧不盖新」一个字没变。version 那种单调递增版本号同理（要大到 1.7e12
+ * 才碰得到这条线）。
+ */
+function guardTimestamp(entry, at) {
+  return Math.min(Number.isInteger(entry.version) && entry.version > 0 ? entry.version : entry.updatedAt, at);
+}
+
+/**
  * 把逻辑条目写进 client_state。条目要么是覆盖写（`value` 是字符串），要么是
  * 删除（`value` 为 `null`）：
  *
@@ -216,14 +256,18 @@ async function enforceClientStateQuota({ db, userId, limits, protectedKeys }) {
  * 包。护栏值落在行的 updated_at 列上（client_state 的比较列本来就是它），
  * 没带 `version` 的写入照旧按 `updatedAt` 比。
  *
+ * 只带哈希：条目不带 `value`、带 `valueSha256` 时，库里内容与哈希一致就只推进时间
+ * 戳（归属、配额保护也按一次写入算），不重写 value；对不上的什么都不写，列进
+ * `valueRequired`，由调用方补发完整 value。见 matchHashEntries。
+ *
  * 条目本身的合法性（namespace / key 字符、value 大小）由调用方先校验好：
  * HTTP handler 逐条拒绝并把原因回给客户端，`writeState()` 直接抛错给 hook。
  *
  * @param {Object} args
  * @param {{ upsertClientState: Function }} args.db
  * @param {string} args.userId
- * @param {CryptoKey|string} args.userKey - 该用户的存储密钥（value 用它加密）
- * @param {Array<{ namespace: string, key: string, value: string|null, updatedAt: number, version?: number }>} args.entries
+ * @param {string} args.userKey - 该用户的存储密钥（value 用它加密）
+ * @param {Array<{ namespace: string, key: string, value?: string|null, valueSha256?: string, updatedAt: number, version?: number }>} args.entries
  *   `version`（可选）：条件写护栏值，见文件头。带了它，这条的 last-write-wins
  *   比较用它（写进行的 updated_at 列）；没带照旧用 `updatedAt`。
  * @param {() => number} [args.now] - 取服务端当前时刻（测试可注入假时钟）。适配器
@@ -232,22 +276,29 @@ async function enforceClientStateQuota({ db, userId, limits, protectedKeys }) {
  *   配置。写完后把这批有写入的、配了配额的命名空间压回上限以内（见
  *   enforceClientStateQuota）。「这批自己就超限」要由调用方先用
  *   findOversizeQuotaNamespaces 拦掉，这里不再检查。
- * @returns {Promise<{ upserted: number, skipped: number, deleted: number, evicted?: number, unknown?: number, skippedEntries: Array<{ namespace: string, key: string }> }>}
+ * @returns {Promise<{ upserted: number, skipped: number, deleted: number, evicted?: number, unknown?: number, unchanged?: number, skippedEntries: Array<{ namespace: string, key: string }>, valueRequired?: Array<{ namespace: string, key: string }> }>}
  *   `evicted`：为守配额淘汰掉的逻辑条目数（不含这批自己的条目），有淘汰时才带。
  *   `upserted` / `skipped` / `deleted` 按逻辑条目计（切片行不计）。旧适配器
- *   回执不完整时，未能确认的逻辑写入计入可选的 `unknown`。四者之和等于条目数。
+ *   回执不完整时，未能确认的逻辑写入计入可选的 `unknown`。四者加上
+ *   `valueRequired` 的条数等于条目数。
+ *   `unchanged`：`upserted` 里有几条是哈希命中、没有重写 value 的；`valueRequired`：
+ *   要带完整 value 重发的条目。两个都只在有内容时才带。
  *   `deleted` 是删除之后 key 已不在库里的条数——删掉了、或本来就没有，
  *   两种都算；被 last-write-wins 拦下的删除（库里那行更新）计入 `skipped`。
  *   `skippedEntries` 逐条列出被拦下的 key，写入与删除都在里面（适配器不回
  *   outcomes / cleanupOutcomes 时，仅整批物理行写入成功可折算成逻辑计数；其余写入计入 unknown，删除一律
  *   按「已删」计）。
  */
-export async function writeClientStateEntries({ db, userId, userKey, entries, now, quota }) {
+export async function writeClientStateEntries({ db, userId, userKey, entries: allEntries, now, quota }) {
   const nowFn = typeof now === 'function' ? now : Date.now;
   // 整批取一次，两处共用：下面钳护栏值的上限是它，传给适配器认「库里那行来自未来」
   // 的判据也是它。分两次取的话，同一批里会出现「按 t1 钳自己、却拿 t2 去判别人是不是
   // 来自未来」的错位，而且同批条目彼此的钳制基准也不一致。
   const at = nowFn();
+  const { hits, skippedEntries, valueRequired } = await matchHashEntries({ db, userId, userKey, entries: allEntries, at });
+  // 没命中的哈希条目到此为止，下面只处理真的要写的。
+  const entries = allEntries.filter((entry) => !isHashOnlyEntry(entry) || hits.has(entry));
+  const tagValues = db.clientStateValueHash === true;
   const physicalRows = [];
   const cleanups = [];
   const rootRowIndexes = [];
@@ -256,24 +307,24 @@ export async function writeClientStateEntries({ db, userId, userKey, entries, no
   const deletions = [];
 
   for (const entry of entries) {
-    // 条件写护栏：带 version 的条目按 version 比新旧（见文件头）。
-    //
-    // 钳到服务端当前时刻：调用方报上来的值只在「不超过现在」的范围内可信。设备时钟
-    // 领先时不钳的话，那台设备写下的行会一直压着别人——哪怕它的内容更旧，别人也盖不
-    // 过去，而这个偏差是持续的，不像网络抖动会自己过去。钳完按到达顺序排，更接近真相。
-    //
-    // 这不动正常路径：钳制只在值大于「现在」时才生效，而正常的时间戳都落在过去，
-    // `min` 取的就是原值——慢包后到仍然拿着自己构建时刻那个较小的值，照样被拦，
-    // 「旧不盖新」一个字没变。version 那种单调递增版本号同理（要大到 1.7e12
-    // 才碰得到这条线）。
     // Keep ownership beside encrypted rows only until the adapter stores the
     // encrypted metadata in the same transaction. Chunk rows share root identity.
     const cloudFields = {
       owner: entry.owner, kind: entry.kind, ownerGeneration: entry.ownerGeneration,
       cloudValue: entry.value, cloudNamespace: entry.namespace, cloudKey: entry.key,
     };
-    const rawGuardAt = Number.isInteger(entry.version) && entry.version > 0 ? entry.version : entry.updatedAt;
-    const guardAt = Math.min(rawGuardAt, at);
+    const guardAt = guardTimestamp(entry, at);
+
+    // 哈希命中：一条不带 value 的物理行，和这批别的写入进同一个事务。不发切片清理，
+    // 切片还要接着用。
+    const keepValue = hits.get(entry);
+    if (keepValue) {
+      rootRowIndexes.push(physicalRows.length);
+      rootRowEntries.push(entry);
+      physicalRows.push({ namespace: entry.namespace, key: entry.key, updatedAt: guardAt, keepValue, ...cloudFields });
+      continue;
+    }
+
     // 不管写还是删，都先清掉这个 key 上一次写入留下的切片行（同一批里先删后写）。
     cleanups.push({
       namespace: chunkNamespaceFor(entry.namespace),
@@ -296,24 +347,33 @@ export async function writeClientStateEntries({ db, userId, userKey, entries, no
 
     rootRowIndexes.push(physicalRows.length);
     rootRowEntries.push(entry);
-    if (stateValueBytes(entry.value) <= STATE_CHUNK_SLICE_BYTES) {
+    // 标签由服务端自己算，不用调用方报的哈希。
+    const valueBytes = utf8.encode(entry.value);
+    const valueSha256 = tagValues ? await sha256Hex(valueBytes) : null;
+    const tagFor = async (ciphertext) => (tagValues
+      ? { valueHash: await stateHashTag(userKey, valueSha256, ciphertext) }
+      : {});
+    if (valueBytes.length <= STATE_CHUNK_SLICE_BYTES) {
+      const value = await encryptForStorage(entry.value, userKey);
       physicalRows.push({
         namespace: entry.namespace,
         key: entry.key,
-        value: await encryptForStorage(entry.value, userKey),
+        value,
+        ...(await tagFor(value)),
         updatedAt: guardAt,
       ...cloudFields,
       });
     } else {
       const slices = splitStateValue(entry.value);
+      const encryptedSlices = await Promise.all(slices.map((slice) => encryptForStorage(slice, userKey)));
       physicalRows.push({
         namespace: entry.namespace,
         key: entry.key,
         value: buildChunkedRootValue(slices.length),
+        ...(await tagFor(encryptedSlices[0])),
         updatedAt: guardAt,
       ...cloudFields,
       });
-      const encryptedSlices = await Promise.all(slices.map((slice) => encryptForStorage(slice, userKey)));
       for (let c = 0; c < encryptedSlices.length; c++) {
         physicalRows.push({
           namespace: chunkNamespaceFor(entry.namespace),
@@ -327,27 +387,34 @@ export async function writeClientStateEntries({ db, userId, userKey, entries, no
   }
 
   if (physicalRows.length === 0 && cleanups.length === 0) {
-    return { upserted: 0, skipped: 0, deleted: 0, skippedEntries: [] };
+    return {
+      upserted: 0, skipped: skippedEntries.length, deleted: 0, skippedEntries,
+      ...(valueRequired.length > 0 ? { valueRequired } : {}),
+    };
   }
 
   // 服务端自己的钟一次取定，整批共用：条件写靠它判断库里那行是不是来自未来
   // （设备时钟跑偏留下的脏行），是就放行覆盖。
   const result = await db.upsertClientState(userId, physicalRows, cleanups, at);
   let upserted = 0;
-  let skipped = 0;
+  let skipped = skippedEntries.length;
   let deleted = 0;
   let unknown = 0;
-  const skippedEntries = [];
+  let unchanged = 0;
   if (Array.isArray(result.outcomes) && result.outcomes.length === physicalRows.length) {
     // 逻辑计数：一条条目的 upserted/skipped 看它的根行，切片行不计数。
     for (let i = 0; i < rootRowIndexes.length; i++) {
+      const entry = rootRowEntries[i];
       if (result.outcomes[rootRowIndexes[i]]) {
         upserted++;
+        if (hits.has(entry)) unchanged++;
+      } else if (hits.has(entry)) {
+        // 比对之后、写入之前，那一行被并发改写或删掉了。
+        valueRequired.push({ namespace: entry.namespace, key: entry.key });
       } else {
         skipped++;
         // 被拦下的 key 逐条回报：写入方（尤其带 version 护栏的）要靠它知道
         // 「这个 key 库里已有更新的数据」，而不是只拿到一个总数去猜。
-        const entry = rootRowEntries[i];
         skippedEntries.push({ namespace: entry.namespace, key: entry.key });
       }
     }
@@ -377,7 +444,7 @@ export async function writeClientStateEntries({ db, userId, userKey, entries, no
   // 配额按空间守而不只靠 TTL：D1 库写满后所有写入一起失败，跟条目多新无关。
   // 写入之后才守：先写后删，这批的写入失败时不会白白淘汰别人。
   const limits = planClientStateQuota(quota);
-  /** 这批有写入的受限命名空间 → 这批写的 key（不会被淘汰）。 */
+  /** 这批有写入的受限命名空间 → 这批写的 key（哈希命中的也算，不会被淘汰）。 */
   const protectedKeys = new Map();
   for (const entry of entries) {
     if (entry.value === null || !limits.has(entry.namespace)) continue;
@@ -396,7 +463,109 @@ export async function writeClientStateEntries({ db, userId, userKey, entries, no
     upserted, skipped, deleted, skippedEntries,
     ...(unknown > 0 ? { unknown } : {}),
     ...(evicted > 0 ? { evicted } : {}),
+    ...(unchanged > 0 ? { unchanged } : {}),
+    ...(valueRequired.length > 0 ? { valueRequired } : {}),
   };
+}
+
+async function sha256Hex(bytes) {
+  return bytesToHex(new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', bytes)));
+}
+
+/** 这条是「只带哈希」的形态吗。带了 value（包括 null）就按普通条目走。 */
+function isHashOnlyEntry(entry) {
+  return entry.value === undefined && typeof entry.valueSha256 === 'string';
+}
+
+/**
+ * 一批 key 的根行，连同切片齐不齐。查库最多两次：根行一次，有分块值时切片一次。
+ *
+ * @returns {Promise<Array<{ root: Object, chunkCount: number|null, chunkRows: Object[]|null }>>}
+ *   不存在的 key 不出现。`chunkCount` 为 null = 单行值；否则 `chunkRows` 是按序排好的
+ *   切片行，不齐或与根行不同戳时为 null（这种 key 读不出完整值）。
+ */
+async function readStateStamps(db, userId, namespace, keys, options = {}) {
+  const roots = (await db.getClientStateStamps(userId, namespace, { keys, ...options }))
+    .map((root) => ({ root, chunkCount: parseChunkedRootCount(root.value_prefix) }));
+  const chunked = roots.filter(({ chunkCount }) => chunkCount !== null);
+  const chunkRows = chunked.length === 0
+    ? []
+    : await db.getClientStateStamps(userId, chunkNamespaceFor(namespace), {
+      keyPrefixes: chunked.map(({ root }) => chunkKeyPrefixFor(root.key)), ...options,
+    });
+  const chunkMap = new Map(chunkRows.map((row) => [row.key, row]));
+  return roots.map(({ root, chunkCount }) => ({
+    root,
+    chunkCount,
+    chunkRows: chunkCount === null ? null : completeChunkRows(root, chunkCount, chunkMap),
+  }));
+}
+
+/**
+ * 给「只带哈希」的条目找库里对应的那一行，分成三类：
+ *
+ *   - 库里那行比这次的护栏值新 → `skippedEntries`，和普通写入同一条 last-write-wins
+ *     （「来自未来」的行照样放行）；
+ *   - 存的内容与哈希一致 → `hits`：条目 → 给适配器的 `keepValue`（查到的那一行的
+ *     样子，写入时拿它确认这行没被并发改过）；
+ *   - 其余（没有这个 key、没记录标签的旧行、对不上、切片不齐、换过主密钥、表没补列、
+ *     适配器不支持）→ `valueRequired`。
+ *
+ * 只看库里实际存的标签，不读 value、不解密。每个命名空间查库最多两次。
+ *
+ * 同一批里同一个 key 出现不止一次时，哈希条目一律要求补发：同批的另一条会改动那一行
+ * 和它的切片，比对结果到写入时已经不算数；归属守卫又是按 key 合并处理的，普通条目不该
+ * 因为和它同批就少走一次 resolveOwner。
+ */
+async function matchHashEntries({ db, userId, userKey, entries, at }) {
+  const hits = new Map();
+  const skippedEntries = [];
+  const valueRequired = [];
+  const groups = new Map();
+  const seen = new Map();
+  for (const entry of entries) {
+    const id = JSON.stringify([entry.namespace, entry.key]);
+    seen.set(id, (seen.get(id) || 0) + 1);
+    if (!isHashOnlyEntry(entry)) continue;
+    if (!groups.has(entry.namespace)) groups.set(entry.namespace, []);
+    groups.get(entry.namespace).push(entry);
+  }
+
+  const supported = db.clientStateValueHash === true && typeof db.getClientStateStamps === 'function';
+  for (const [namespace, group] of groups) {
+    const stamps = supported
+      ? await readStateStamps(db, userId, namespace, [...new Set(group.map((entry) => entry.key))], { withHash: true })
+      : [];
+    const byKey = new Map(stamps.map((stamp) => [stamp.root.key, stamp]));
+    for (const entry of group) {
+      const name = { namespace, key: entry.key };
+      const stamp = byKey.get(entry.key);
+      const storedAt = stamp?.root.updated_at;
+      if (stamp && storedAt > guardTimestamp(entry, at) && storedAt <= at) {
+        skippedEntries.push(name);
+        continue;
+      }
+      const tag = stamp?.root.value_hash;
+      const firstCiphertext = stamp?.chunkCount === null ? stamp.root.value_prefix : stamp?.chunkRows?.[0].value_prefix;
+      if (
+        seen.get(JSON.stringify([namespace, entry.key])) > 1 || !tag || !firstCiphertext
+        || tag !== await stateHashTag(userKey, entry.valueSha256, firstCiphertext)
+      ) {
+        valueRequired.push(name);
+        continue;
+      }
+      hits.set(entry, {
+        updatedAt: storedAt,
+        valueHash: tag,
+        ...(stamp.chunkCount === null ? {} : {
+          chunkNamespace: chunkNamespaceFor(namespace),
+          chunkKeyPrefix: chunkKeyPrefixFor(entry.key),
+          chunkCount: stamp.chunkCount,
+        }),
+      });
+    }
+  }
+  return { hits, skippedEntries, valueRequired };
 }
 
 /**
@@ -424,34 +593,20 @@ export async function writeClientStateEntries({ db, userId, userKey, entries, no
  * @returns {Promise<{ present: Array<{ key: string, updatedAt: number }>, missing: string[] }>}
  */
 export async function queryClientStatePresence({ db, userId, namespace, keys, touchBefore, now }) {
-  const roots = await db.getClientStateStamps(userId, namespace, { keys });
-  const chunkCounts = new Map();
-  for (const root of roots) {
-    const count = parseChunkedRootCount(root.value_prefix);
-    if (count !== null) chunkCounts.set(root.key, count);
-  }
-  const chunkNamespace = chunkNamespaceFor(namespace);
-  const chunkRows = chunkCounts.size === 0
-    ? []
-    : await db.getClientStateStamps(userId, chunkNamespace, {
-      keyPrefixes: [...chunkCounts.keys()].map(chunkKeyPrefixFor),
-    });
-  const chunkMap = new Map(chunkRows.map((row) => [row.key, row]));
-
   /** key → 当前 updated_at；不在的 key 不进来。 */
   const stamps = new Map();
-  for (const root of roots) {
-    const count = chunkCounts.get(root.key);
-    if (count === undefined || completeChunkRows(root, count, chunkMap) !== null) {
-      stamps.set(root.key, root.updated_at);
-    }
+  const chunkedKeys = new Set();
+  for (const { root, chunkCount, chunkRows } of await readStateStamps(db, userId, namespace, keys)) {
+    if (chunkCount !== null && chunkRows === null) continue; // 切片不齐，读不出来
+    stamps.set(root.key, root.updated_at);
+    if (chunkCount !== null) chunkedKeys.add(root.key);
   }
 
   if (touchBefore !== undefined) {
     const targets = [...stamps]
       .filter(([, updatedAt]) => updatedAt < touchBefore)
-      .map(([key, updatedAt]) => (chunkCounts.has(key)
-        ? { namespace, key, updatedAt, chunkNamespace, chunkKeyPrefix: chunkKeyPrefixFor(key) }
+      .map(([key, updatedAt]) => (chunkedKeys.has(key)
+        ? { namespace, key, updatedAt, chunkNamespace: chunkNamespaceFor(namespace), chunkKeyPrefix: chunkKeyPrefixFor(key) }
         : { namespace, key, updatedAt }));
     const touched = await db.touchClientState(userId, targets, now);
     targets.forEach((target, i) => {
