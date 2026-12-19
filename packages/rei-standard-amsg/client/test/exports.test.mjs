@@ -135,6 +135,16 @@ test('ReiClient rejects invalid maxPayloadBytes config', () => {
   );
 });
 
+test('state sync helpers and the reusable transport methods are exported', async () => {
+  const sdk = await import('../src/index.js');
+  for (const name of ['createLatestStateSync', 'classifyClientStateWrite', 'hashStateValue']) {
+    assert.equal(typeof sdk[name], 'function', name);
+  }
+  for (const name of ['encryptPayload', 'decryptPayload', 'request', 'setServerFeatures', 'getKnownServerFeatures', 'syncClientState']) {
+    assert.equal(typeof ReiClient.prototype[name], 'function', name);
+  }
+});
+
 test('every shared push builder / guard is re-exported unchanged', async () => {
   const shared = await import('@rei-standard/amsg-shared');
   const client = await import('../src/index.js');

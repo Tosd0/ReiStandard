@@ -30,6 +30,10 @@
 - [发送即时消息（加密 vs 明文）](#发送即时消息加密-vs-明文)
 - [`messages` 多轮 / `splitPattern` 自定义分句](#messages-多轮--splitpattern-自定义分句)
 - [本地软清空与可选 `maxPayloadBytes`](#本地软清空与可选-maxpayloadbytes)
+- [传输压缩](#传输压缩)
+- [自己的路由：`request()` / `encryptPayload()` / `decryptPayload()`](#自己的路由request--encryptpayload--decryptpayload)
+- [状态同步队列](#状态同步队列)
+- [内容没变就不重传：`syncClientState()`](#内容没变就不重传syncclientstate)
 - [其他工具：scheduleMessage / listMessages / client-state / subscribePush…](#其他工具)
 - [模块格式与环境](#模块格式与环境)
 - [Server-owned cloud data management](#server-owned-cloud-data-management)
@@ -545,7 +549,7 @@ splitPattern: ['(\\n\\n+)', '([。！？!?]+)'], // 数组级联：先段落、�
 
 ## 本地软清空与可选 `maxPayloadBytes`
 
-`scheduleMessage` / `sendInstant` / `consumeInstantStream` / `deliver` / `updateMessage` 在发请求**之前**会执行 `avatarUrl` 软清空保护。请求体大小默认不限制；要开启本地大小护栏可在构造器显式传 `maxPayloadBytes`（对上述五个方法以及 `putClientState` / `putPushSubscription` / `putLlmCredentials` / `ackOutbox`、云端数据管理写接口均生效）：
+`scheduleMessage` / `sendInstant` / `consumeInstantStream` / `deliver` / `updateMessage` 在发请求**之前**会执行 `avatarUrl` 软清空保护。请求体大小默认不限制；要开启本地大小护栏可在构造器显式传 `maxPayloadBytes`（对上述五个方法以及 `putClientState` / `putPushSubscription` / `putLlmCredentials` / `ackOutbox`、云端数据管理写接口、`request()` 均生效）：
 
 ```js
 const client = new ReiClient({
@@ -574,6 +578,101 @@ try {
 
 ---
 
+## 传输压缩
+
+发往 amsg-server 的请求和它回的加密响应都可以压缩，默认开着，但只在确认服务端支持之后才真正压。一共两层，各自独立：
+
+| 层 | 做什么 | 服务端要有的 feature | 体积门槛 |
+|---|---|---|---|
+| 信封 | 明文先 gzip 再加密；同时声明能收压缩过的加密响应（`X-Response-Encrypted: true, gzip`） | `envelope-gzip` | 明文 ≥ 1024 字节 |
+| HTTP | 整个请求体 gzip，带 `Content-Encoding: gzip` | `gzip-request-body` | 请求体 ≥ 16384 字节 |
+
+`sendInstant` / `consumeInstantStream` / `deliver` 不在此列，它们的请求体压缩是 `compressRequest` 选项。
+
+### SDK 怎么知道服务端支持什么
+
+宿主已经拉过 `/capabilities` 的话直接告诉它，SDK 就不再自己问：
+
+```js
+const client = new ReiClient({ baseUrl, userId, serverFeatures: cachedFeatures });
+client.setServerFeatures(features);   // 之后随时更新；传 null 回到「未知」
+client.getKnownServerFeatures();      // string[]，还不知道时是 null
+```
+
+没告诉它时，SDK 在 `init()`、以及第一次发带请求体或收加密响应的请求时，在后台发一次 `GET /capabilities`。业务请求不等它，这期间照常以不压缩的方式发出去。探测失败不影响业务请求，至少隔 60 秒再试。自己调 `getCapabilities()` 的结果也会记下来。不想要这次后台请求就传 `serverFeatures: []`，代价是不压缩。
+
+服务端回退了版本、或者 `serverFeatures` 给得不准时，压缩过的请求会被回「读不懂请求体」（415，或 400 加 `INVALID_JSON` / `DECRYPTION_FAILED` 这类 code）。SDK 会不压缩地重发一次并返回那次的结果，然后回到「未知」。解压后超过服务端上限（413 `REQUEST_BODY_TOO_LARGE`）也会这样重发一次，已知的 features 留着。内置端点都在动手之前返回这类错误，重发不会重复执行。
+
+### 配置
+
+```js
+new ReiClient({
+  baseUrl, userId,
+  compression: {                       // 传 false 两层都关；以下除 gzip 外都是默认值
+    envelope: true,
+    // http 不写 = 自动，见下；true = 所有请求都压；false = 关
+    envelopeThresholdBytes: 1024,
+    httpThresholdBytes: 16384,
+    gzip: (bytes) => gzipSync(bytes),  // 备用压缩函数，如 fflate / pako 的
+    maxDecompressedBytes: 128 * 1024 * 1024,
+  },
+});
+```
+
+- `gzip`：部分移动端浏览器的 `CompressionStream` 会不抛错、直接产出缺尾部的 gzip。SDK 每次压完都核对头部、CRC32 和长度，对不上就改用这个函数再压一次（同样核对），还不行就发原文。没有 `CompressionStream` 的环境也用它。函数收到 `Uint8Array`、返回 `Uint8Array`（或它的 Promise），不要改动传进来的字节。包本身不带压缩库，不传也能正常收发。
+- `maxDecompressedBytes`：响应解压后的上限，超过抛 `code: 'DECOMPRESSED_TOO_LARGE'`。
+- 压完不比原文小时一律发原文。
+
+### HTTP 层与 CORS
+
+HTTP 层会带 `Content-Encoding` 请求头，跨域时要部署的 CORS 名单（`Access-Control-Allow-Headers`）放行它才用得上。自己写了 `cors.allowHeaders` 的，把 `Content-Encoding` 加进去。`gzip-request-body` 只说明服务端读得懂，说明不了名单放没放行，所以默认（`http` 不写）时 SDK 按 origin 分别摸清楚：
+
+| 这个 origin | PUT / DELETE | POST |
+|---|---|---|
+| 还不知道 | 压着发；报网络错误就立刻补发一次不带这个头的 | 不压 |
+| 有压过的请求拿到了响应（不论状态码） | 压 | 压 |
+| 补发的那次通了 | 不压 | 不压 |
+
+补发的那次也报网络错误时当作断网，错误照抛，下次再试。POST 重发有重复执行的风险，所以要等同一个 origin 上的其他请求先证实。记录只在这个 `ReiClient` 实例里有效。
+
+- `http: true`：确认名单放行了就这么写，POST 从第一次就压。网络错误照抛，不补发
+- `http: false`：不用这一层
+
+### 关掉或调整
+
+`compression: false` 两层都关；只关一层写 `{ envelope: false }` 或 `{ http: false }`。只想让某一次请求不压缩，给 `putClientState(entries, { compress: false })`、`syncClientState(entries, { compress: false })` 或 `request(path, { compress: false })` 传 `compress: false`。服务端解压要花 CPU，大致随体积增长，JSON 文本每 MiB 是毫秒量级，base64 图片这类压不动多少的内容花得更多、省得更少。Worker CPU 紧的部署可以只开一层，或调高两个阈值。
+
+## 自己的路由：`request()` / `encryptPayload()` / `decryptPayload()`
+
+在 worker 外面挂了自己的路由时，用 `request()` 发请求，鉴权头、加密、压缩、解密都和内置方法一致：
+
+```js
+const result = await client.request('/my-route', {
+  payload: { hello: 'world' },   // 任意可 JSON 序列化的值；不给就不带 body
+  query: { page: 2 },            // undefined / null 的键会跳过
+});
+```
+
+| 选项 | 默认 | 说明 |
+|---|---|---|
+| `method` | `'POST'` | |
+| `payload` | — | |
+| `encrypt` | `true` | `true` 装进加密信封，要先 `init()`；`false` 发明文 JSON |
+| `query` / `headers` / `signal` | — | `headers` 收普通对象或 `Headers`，盖不掉 SDK 自己设的那些（不分大小写） |
+| `baseUrl` | 构造参数的 `baseUrl` | 换一个基址。已知的服务端 features 同样用在它上面 |
+| `decryptResponse` | `true` | 响应是 `{ encrypted: true, data: 信封 }` 时把 `data` 解开 |
+| `rawResponse` | `false` | `true` 直接返回 `Response`，不解析也不解密 |
+
+自动带上的头是 `X-User-Id`、`X-Client-Token`（配了 `serverToken` 时）、`X-Response-Encrypted`、`X-Encryption-Version: 1`，有加密请求体时再加 `X-Payload-Encrypted: true`。响应不是 JSON 时抛 `code: 'NON_JSON_RESPONSE'`，带 `status`。
+
+压缩过的请求被回 415、400 加「读不懂请求体」那几个 code（`UNSUPPORTED_CONTENT_ENCODING` / `INVALID_CONTENT_ENCODING` / `INVALID_JSON` / `INVALID_REQUEST_BODY` / `INVALID_ENCRYPTED_PAYLOAD` / `INVALID_PAYLOAD_FORMAT` / `DECRYPTION_FAILED`）、或 413 加 `REQUEST_BODY_TOO_LARGE` 时，`request()` 会不压缩重发一次。自己的路由只能在还没产生任何副作用时回这些；已经做了事再回，同一个请求会执行两遍。
+
+请求必须自己拼的（比如要走别的网络库），用信封这一层：
+
+- `encryptPayload(payload, { gzip }?)` —— 返回 `{ iv, authTag, encryptedData }`。`payload` 是字符串时视为已经序列化好的 JSON。不传 `gzip` 时按上面的条件自动决定压不压；`false` 一定不压，`true` 跳过条件直接压。服务端读不懂压缩内容时的重发只有 `request()` 会做
+- `decryptPayload(envelope)` —— 解开信封，里面压缩过的自动解压，返回 `JSON.parse` 后的值
+
+---
 
 ## 状态同步队列
 
@@ -625,11 +724,28 @@ await sync.discard(report.outcomes
 
 ### 写入回执与旧适配器
 
-不使用队列时，可直接调用 `classifyClientStateWrite(entries, response)`，按原请求顺序得到 `applied`、`conflict`、`rejected`、`unknown` 或 `failed`。分类依据是 `skippedEntries`、`rejected` 和完整计数，HTTP 成功本身不足以确认每条都已写入。
+不使用队列时，可直接调用 `classifyClientStateWrite(entries, response)`，按原请求顺序得到 `applied`、`conflict`、`rejected`、`unknown` 或 `failed`；用 `putClientState` 发过只带哈希的条目时还会有 `value-required`（服务端要完整 `value`，这次没写）。分类依据是 `skippedEntries`、`rejected` 和完整计数，HTTP 成功本身不足以确认每条都已写入。
 
 服务端适配器只有旧式 `{ upserted, skipped }` 物理行总数时，所有根行和分块都确认写入、且 skipped 为零，服务端才折算成逻辑条数。否则无法确认的逻辑写入计入 `data.unknown`，保留待同步值。客户端也兼容旧服务器返回的精确全物理行成功计数，分块数按 UTF-8 码点边界计算；部分物理计数不能拿来猜哪些 key 成功。
 
 旧接口缺失的信息无法从总数补回。例如旧服务器返回 `{ upserted: 1, skipped: 0 }`，客户端无法区分它是完整的一条逻辑回执，还是残缺的一行物理回执；需要服务器按上述规则归一化。另一个兼容边界是删除：旧适配器不提供 `cleanupOutcomes` 时，服务端沿用按请求数计为 deleted 的行为，不能据此确认陈旧删除是否被条件写拦住。需要精确冲突判断的自定义适配器应实现逐行 outcomes 和 cleanupOutcomes。
+
+## 内容没变就不重传：`syncClientState()`
+
+`syncClientState(entries, { minHashBytes }?)` 的入参和返回值与 `putClientState` 一样，区别是大条目先只发内容的 SHA-256。服务端那边内容一致就只更新时间戳，不一致或还没有的，SDK 再补发完整内容。适合反复同步一批大多没变的大值：
+
+```js
+const sync = createLatestStateSync({ send: entries => client.syncClientState(entries) });
+```
+
+- `value` 的 UTF-8 字节数达到 `minHashBytes`（默认 4096）的才先发哈希，小条目和 `value: null` 照常发
+- 服务端要有 `client-state-value-hash`。没有、或者还不知道有没有时，就是一次普通的 `putClientState`
+- 全部命中一趟请求，有要补发的两趟。两趟不是一个事务，第二趟失败时第一趟写入的已经落库：网络错误照抛；配了 `maxPayloadBytes` 的，补发完整内容可能抛 `PAYLOAD_TOO_LARGE_LOCAL`；服务端拒绝则返回 `{ success: false, error, data: <第一趟的 data> }`。哪种情况整批重试都是安全的
+- 服务端给这个命名空间配了存储配额（`clientStateQuota`）时，「同一请求写入的 key 不淘汰」只管单次请求：第一趟命中的条目，第二趟写入时可能被淘汰
+- `data.unchanged` 是 `upserted` 里有几条内容没变、没有重写
+- 同一批里有重复的 namespace/key 时整批按普通写入发
+
+自己拼条目的话，`putClientState` 也收只带哈希的：用导出的 `hashStateValue(value)` 算出 `valueSha256`，代替 `value` 放进条目。没命中的列在 `data.valueRequired: [{ namespace, key }]` 里，这些条目什么都没写，要带完整 `value` 再发一次。
 
 ## 按引用读取附件
 
@@ -649,13 +765,16 @@ await sync.discard(report.outcomes
 - `updateMessage(uuid, updates)` —— 改任务字段
 - `cancelMessage(uuid)` —— 取消任务
 - `listMessages(opts)` —— 拉当前 user 的任务列表。每条任务只带 `charId` / `clientTaskId` 两个 `metadata` 子字段
-- `getMessage(uuid)` —— 单条任务（`GET /message`），比列表多给**完整的 `metadata`**。`updateMessage` 对 `metadata` 是整体替换，只改其中一个键就得先用它读回完整那份，改完再整份传上去；只传一部分会把存在里面的其余键一起冲掉。只读得到还没发出去的任务（已完成/已失败 → 409，不存在 → 404）
+- `getMessage(uuid, { includeMetadata }?)` —— 单条任务（`GET /message`），比列表多给**完整的 `metadata`**。`updateMessage` 对 `metadata` 是整体替换，只改其中一个键就得先用它读回完整那份，改完再整份传上去；只传一部分会把存在里面的其余键一起冲掉。只读得到还没发出去的任务（已完成/已失败 → 409，不存在 → 404）。只看状态、用不上 metadata 时传 `{ includeMetadata: false }`，返回的 `task` 不含 `metadata`，省下它的传输量；worker 要有 `get-message-without-metadata`，没有的照旧返回全量
 - `subscribePush(vapidPublicKey, registration)` —— 标准 Push API 订阅封装，返回的 endpoint 保证是活的（认出 Chromium 的 `permanently-removed.invalid` 占位订阅就退掉重订，最多三次；仍然拿不到就抛 `PUSH_ENDPOINT_ZOMBIE`）
 
 对接 amsg-server 的配套方法：
 
 - `getVapidPublicKey()` —— 拉 worker 自己的 VAPID 公钥（`GET /vapid-public-key`，单用户线），创建 Web Push 订阅时作 `applicationServerKey` 用；worker 没配公钥时抛 `Error`，带 `status` 和服务端的 `code`（`init()` 失败同样）
-- `getCapabilities()` —— 拉 worker 能力清单（`GET /capabilities`，单用户线），返回 `{ serverVersion, features }`；worker 太旧没有该端点（404 或非 JSON 响应）时返回 `null`，可以据此提示「worker 需要重新部署」而不是让新功能静默失效
+- `getCapabilities()` —— 拉 worker 能力清单（`GET /capabilities`，单用户线），返回 `{ serverVersion, features }`；worker 太旧没有该端点（404 或非 JSON 响应）时返回 `null`，可以据此提示「worker 需要重新部署」而不是让新功能静默失效。结果同时用来决定压不压缩，见[传输压缩](#传输压缩)
+- `setServerFeatures(features)` / `getKnownServerFeatures()` —— 设置 / 读取 SDK 认为服务端支持的 features
+- `request(path, options?)`、`encryptPayload(payload, opts?)`、`decryptPayload(envelope)` —— 见[自己的路由](#自己的路由request--encryptpayload--decryptpayload)
+- `syncClientState(entries, options?)` —— 内容没变的大值不重传的 `putClientState`，见[上面那节](#内容没变就不重传syncclientstate)
 - `putClientState(entries)` —— 批量 upsert 客户端状态到云端镜像（`PUT /client-state`，单用户线）。entries 为 `[{ namespace, key, value, updatedAt, owner?, kind?, ownerGeneration? }]`（`value` 需自行序列化成字符串、`updatedAt` 为毫秒时间戳；`value` 传 `null` 表示删掉这个 key，server 特性位 `client-state-delete` 起认，老 server 按 `INVALID_STATE_VALUE` 逐条拒）；按 `updatedAt` last-write-wins，重发旧批次无害；返回 `{ success, data?: { upserted, skipped, deleted?, skippedEntries?, rejected?, unknown? }, error? }`，非法/超限条目只拒绝自己并写入 `data.rejected` 明细。单值超 200KB 时 worker 自动分片存储（用 `getCapabilities()` 探测 `features` 含 `client-state-chunking`，别判版本号）
 - `getClientState(namespace, { key }?)` —— 读回整个 namespace，或指定 key 的零至一条完整值（走加密响应信封，方法内解密并由服务器拼好分块）
 - `getAttachment(ref)` —— 按完整附件引用读取原始字符串，过期、缺失或不匹配返回 `null`，读取不删除
@@ -673,6 +792,8 @@ await sync.discard(report.outcomes
 
 运行要求：浏览器或 Node `>=20.3.0`（`package.json` 的 `engines`）。
 
+包里还导出几个独立函数：`createLatestStateSync` / `classifyClientStateWrite`（见[状态同步队列](#状态同步队列)）和 `hashStateValue`。
+
 以及从 `@rei-standard/amsg-shared` re-export 的运行时常量 / builder / type guard：
 
 - `MESSAGE_KIND` / `MESSAGE_TYPE` / `PUSH_SOURCE`
@@ -688,7 +809,7 @@ await sync.discard(report.outcomes
 - ESM：`import { ReiClient } from '@rei-standard/amsg-client'`
 - CJS：`const { ReiClient } = require('@rei-standard/amsg-client')`
 - 类型：包内提供 `types` 入口（`dist/index.d.ts`）
-- 浏览器环境（需 `fetch`、`crypto.subtle`、`ReadableStream`、`AbortController`）
+- 浏览器环境（需 `fetch`、`crypto.subtle`、`ReadableStream`、`AbortController`；`CompressionStream` / `DecompressionStream` 可选，没有就不压缩）
 - Push 订阅需可用 Service Worker 与 Push API
 - `userId` 必须是 UUID v4（明文 instant 模式 `instantEncryption: false` 下可省）
 
