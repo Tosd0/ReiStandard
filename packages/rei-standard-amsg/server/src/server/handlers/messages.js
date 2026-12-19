@@ -6,7 +6,7 @@
  */
 
 import { deriveUserEncryptionKey, encryptPayload } from '../lib/encryption.js';
-import { requireUserId } from '../lib/request.js';
+import { requireUserId, responseEncryptOptions } from '../lib/request.js';
 import { projectStoredTask } from '../lib/task-projection.js';
 
 const TASK_STATUS_FILTERS = ['all', 'pending', 'sent', 'failed'];
@@ -55,7 +55,7 @@ export function createMessagesHandler(ctx) {
       tasks: decryptedTasks,
       pagination: { total, limit, offset, hasMore: offset + limit < total }
     };
-    const encryptedResponse = await encryptPayload(responsePayload, userKey);
+    const encryptedResponse = await encryptPayload(responsePayload, userKey, responseEncryptOptions(ctx, headers));
 
     return {
       status: 200,

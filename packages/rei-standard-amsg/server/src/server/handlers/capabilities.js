@@ -146,6 +146,13 @@ export const SERVER_FEATURES = Object.freeze([
   'attachments',
   // messageType: 'instant' 落库即回 202（带 dispatch），投递在后台跑，客户端不用挂着连接。
   'instant-background',
+  // 加密信封里的明文可以是 gzip；X-Response-Encrypted 带 gzip 时，加密响应也压。
+  'envelope-gzip',
+  // GET /message 认 includeMetadata=false：task 里不带整份 metadata。
+  'get-message-without-metadata',
+  // PUT /client-state 的 entry 可以只带 valueSha256：内容没变就只推进时间戳，对不上
+  // 的在 data.valueRequired 里点名，要带完整 value 重发。
+  'client-state-value-hash',
 ]);
 
 export function createCapabilitiesHandler(ctx) {

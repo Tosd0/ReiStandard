@@ -66,6 +66,11 @@ import { normalizeVapidSubject } from '@rei-standard/amsg-shared';
  * @property {number} [maxDeliveryRetries] - 定时任务一次触发投递失败后最多再重试
  *   几次（默认 3，0 = 第一次失败就终审）。只管 `/send-notifications` 的退避阶梯，
  *   `messageType: 'instant'` 的任务也走这条阶梯。
+ * @property {number} [maxRequestBodyBytes] - 加密信封里的 gzip 解压后的字节上限（默认
+ *   32MB），超了回 413 REQUEST_BODY_TOO_LARGE。HTTP 层的 `Content-Encoding: gzip` 由
+ *   宿主自己的路由读，用 `readRequestBody(request, { maxBytes })` 传同一个数。
+ * @property {number} [maxResponseGzipBytes] - 加密响应的明文超过这个字节数就不压缩
+ *   （默认 256KB，`0` = 一律不压）。
  * @property {(task: { uuid: string, userId: string, tenantId: string, run: () => Promise<Object> }) => void | Promise<void>} [dispatchInstant]
  *   `messageType: 'instant'` 落库后调一次，让这条任务马上开始投递。`task.run()` 跑
  *   这一条（等于对这个租户的库调 `runTask`），交给一个不挂在请求上的执行者去调。
@@ -152,6 +157,9 @@ export async function createReiServer(config) {
     // 时带进 runScheduledTick。
     maxGenerationRetries: config.maxGenerationRetries,
     maxDeliveryRetries: config.maxDeliveryRetries,
+    // 压缩信封解开后的字节上限、压缩响应的明文字节上限，与单用户 server 同名同义。
+    maxRequestBodyBytes: config.maxRequestBodyBytes,
+    maxResponseGzipBytes: config.maxResponseGzipBytes,
     tenant: {
       initSecret
     },
@@ -229,11 +237,14 @@ export {
 } from './lib/webpush-webcrypto.js';
 export { createSingleUserCloudflareWorker } from './cloudflare/single-user-worker.js';
 export { INSTANT_TICK_BINDING, kickInstantTick } from './cloudflare/instant-tick.js';
-export { deriveUserEncryptionKey, decryptPayload, encryptPayload, encryptForStorage, decryptFromStorage } from './lib/encryption.js';
+export { DEFAULT_MAX_RESPONSE_GZIP_BYTES, deriveUserEncryptionKey, decryptPayload, encryptPayload, encryptForStorage, decryptFromStorage } from './lib/encryption.js';
 export { validateScheduleMessagePayload, validateLlmMessagesArray, validateSplitPattern, validateAvatarUrl, isValidISO8601, isValidUrl, isValidUUID, isValidUUIDv4, isValidTimeZoneId } from './lib/validation.js';
 // 请求正文的读取口（`Content-Encoding: gzip` 在这一步还原）。自己包路由的宿主
 // 用它代替 `await request.text()`，压缩请求体就跟单用户 Worker 一样自动认。
-export { readRequestBody, DEFAULT_MAX_REQUEST_BODY_BYTES } from './lib/request.js';
+// 加密响应要不要压，用 acceptsGzipEnvelope(headers) 问一声：
+// encryptPayload(data, key, { gzip: acceptsGzipEnvelope(headers) })。明文超过
+// DEFAULT_MAX_RESPONSE_GZIP_BYTES 的不压，传 gzipMaxBytes 调。
+export { readRequestBody, acceptsGzipEnvelope, DEFAULT_MAX_REQUEST_BODY_BYTES } from './lib/request.js';
 // 一条任务正文的明文字节上限（超了 POST /schedule-message、PUT /update-message
 // 回 400 TASK_PAYLOAD_TOO_LARGE）。客户端想在提交前自己预算就读这一份，别手抄
 // 第二个数——它是按 D1 的单行上限反推出来的，见 lib/validation.js。

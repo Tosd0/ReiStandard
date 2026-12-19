@@ -11,6 +11,9 @@
  * 之类）一起冲掉。列表接口不跟着改，是因为一页最多 100 条，每条都驮着整份
  * metadata 会把响应撑得很大，而列表要的只是「有哪些任务」。
  *
+ * 只想看任务状态、不打算改 metadata 的调用方带 `includeMetadata=false`（或
+ * `0`），`task` 里就没有 `metadata` 键，形状与列表里的一条相同。
+ *
  * 只读得到还没发出去的任务（`status = 'pending'`），已完成 / 已失败的返回
  * 409 —— 与 `PUT /update-message` 同一口径：读回来就是为了改，改不动的也没必要
  * 读回来。
@@ -20,7 +23,7 @@
  */
 
 import { deriveUserEncryptionKey, decryptFromStorage, encryptPayload } from '../lib/encryption.js';
-import { requireUserId } from '../lib/request.js';
+import { requireUserId, responseEncryptOptions } from '../lib/request.js';
 import { projectTask } from '../lib/task-projection.js';
 
 export function createGetMessageHandler(ctx) {
@@ -37,7 +40,8 @@ export function createGetMessageHandler(ctx) {
     if (gate.error) return gate.error;
     const { userId } = gate;
 
-    const taskUuid = new URL(url, 'https://dummy').searchParams.get('id');
+    const query = new URL(url, 'https://dummy').searchParams;
+    const taskUuid = query.get('id');
     if (!taskUuid) {
       return { status: 400, body: { success: false, error: { code: 'TASK_ID_REQUIRED', message: '缺少任务ID' } } };
     }
@@ -76,7 +80,8 @@ export function createGetMessageHandler(ctx) {
     const userKey = await deriveUserEncryptionKey(userId, masterKey);
     const decrypted = JSON.parse(await decryptFromStorage(row.encrypted_payload, userKey));
     // 投影形状与列表接口共用一份（lib/task-projection.js），凭据一个都不出现。
-    const task = projectTask(row, decrypted, { includeMetadata: true });
+    const includeMetadata = !['false', '0'].includes(query.get('includeMetadata'));
+    const task = projectTask(row, decrypted, { includeMetadata });
 
     return {
       status: 200,
@@ -84,7 +89,7 @@ export function createGetMessageHandler(ctx) {
         success: true,
         encrypted: true,
         version: 1,
-        data: await encryptPayload({ task }, userKey)
+        data: await encryptPayload({ task }, userKey, responseEncryptOptions(ctx, headers))
       }
     };
   }

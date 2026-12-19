@@ -428,6 +428,34 @@ describe('createReiServer v2.0.1 flow', () => {
     assert.equal(ok.status, 200);
   });
 
+  it('createReiServer 认 maxRequestBodyBytes 与 maxResponseGzipBytes', async () => {
+    const run = async (config) => {
+      const limited = await buildServer(config);
+      const init = await limited.handlers.initTenant.POST(
+        { 'x-init-secret': 'init-secret' },
+        { tenantId: crypto.randomUUID(), driver: 'neon', databaseUrl: 'postgres://tenant-db' }
+      );
+      const headers = {
+        authorization: `Bearer ${init.body.data.tenantToken}`, 'x-user-id': TEST_USER_ID,
+        'x-payload-encrypted': 'true', 'x-encryption-version': '1', 'x-response-encrypted': 'true, gzip'
+      };
+      const { userKey } = (await limited.handlers.getUserKey.GET('/api/v1/get-user-key', headers)).body.data;
+      await registerPushSubscription(limited, init.body.data.tenantToken, userKey);
+      const scheduled = await limited.handlers.scheduleMessage.POST(headers, await encryptPayload({
+        contactName: 'Rei', messageType: 'fixed', userMessage: 'hi', metadata: { note: 'A'.repeat(20_000) },
+        firstSendTime: new Date(Date.now() + 60_000).toISOString()
+      }, userKey, { gzip: true }));
+      if (scheduled.status !== 201) return { scheduled };
+      const read = await limited.handlers.getMessage.GET(`/api/v1/message?id=${scheduled.body.data.uuid}`, headers);
+      return { scheduled, responseChars: read.body.data.encryptedData.length };
+    };
+    assert.ok((await run({})).responseChars < 5000);
+    assert.ok((await run({ maxResponseGzipBytes: 0 })).responseChars > 20_000);
+    const { scheduled } = await run({ maxRequestBodyBytes: 10_000 });
+    assert.equal(scheduled.status, 413);
+    assert.deepEqual(scheduled.body.error.details, { maxBytes: 10_000 });
+  });
+
   it('protected endpoint rejects missing tenant token', async () => {
     const result = await server.handlers.getUserKey.GET('/api/v1/get-user-key', {
       'x-user-id': TEST_USER_ID

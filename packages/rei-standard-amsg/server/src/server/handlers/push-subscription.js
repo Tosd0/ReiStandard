@@ -23,7 +23,7 @@
  */
 
 import { deriveUserEncryptionKey, decryptPayload } from '../lib/encryption.js';
-import { getHeader, isPlainObject, parseEncryptedBody, requireUserId } from '../lib/request.js';
+import { bodyTooLargeResponse, getHeader, isPlainObject, parseEncryptedBody, requireUserId } from '../lib/request.js';
 import {
   decodePushSubscriptionRow,
   isPushSubscriptionShape,
@@ -64,8 +64,10 @@ export function createPushSubscriptionHandler(ctx) {
     const userKey = await deriveUserEncryptionKey(userId, masterKey);
     let payload;
     try {
-      payload = await decryptPayload(parsedBody.data, userKey);
+      payload = await decryptPayload(parsedBody.data, userKey, { maxBytes: ctx.maxRequestBodyBytes });
     } catch (error) {
+      const tooLarge = bodyTooLargeResponse(error);
+      if (tooLarge) return tooLarge;
       if (error instanceof SyntaxError) {
         return err(400, 'INVALID_PAYLOAD_FORMAT', '解密后的数据不是有效 JSON');
       }

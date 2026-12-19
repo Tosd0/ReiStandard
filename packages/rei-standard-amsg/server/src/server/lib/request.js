@@ -8,25 +8,15 @@
  */
 
 import { isValidUUIDv4 } from './validation.js';
+import { DEFAULT_MAX_REQUEST_BODY_BYTES, looksGzipped, gunzipToText } from './gzip.js';
+
+export { DEFAULT_MAX_REQUEST_BODY_BYTES };
 
 export const REQUEST_ERRORS = {
   INVALID_JSON: { code: 'INVALID_JSON', message: '请求体不是有效的 JSON' },
   INVALID_REQUEST_BODY: { code: 'INVALID_REQUEST_BODY', message: '请求体格式无效' },
   INVALID_ENCRYPTED_PAYLOAD: { code: 'INVALID_ENCRYPTED_PAYLOAD', message: '加密数据格式错误' }
 };
-
-/**
- * 解压后请求体的字节上限（默认 32MB）。
- *
- * 只管 gzip 那条路：压缩数据能用很小的体积展开成极大的正文（几百 KB 换几个
- * GB），不设上限等于把内存交给调用方决定。不压缩的请求体不受这个数约束，行为
- * 与以前一致——那条路的体积本来就摆在传输量上，平台自己的请求大小限制盖得住。
- */
-export const DEFAULT_MAX_REQUEST_BODY_BYTES = 32 * 1024 * 1024;
-
-/** gzip 数据的头两个字节（RFC 1952）。 */
-const GZIP_MAGIC_0 = 0x1f;
-const GZIP_MAGIC_1 = 0x8b;
 
 /**
  * `Content-Encoding` 头归一化：小写、去空格、丢掉 `identity`。
@@ -42,43 +32,6 @@ function normalizeContentEncoding(raw) {
   if (tokens.length === 0) return '';
   if (tokens.length === 1) return tokens[0];
   return value;
-}
-
-/** 这堆字节看起来是 gzip 吗（魔数判断）。 */
-function looksGzipped(bytes) {
-  return bytes.length >= 2 && bytes[0] === GZIP_MAGIC_0 && bytes[1] === GZIP_MAGIC_1;
-}
-
-/**
- * 解 gzip 并按 UTF-8 解码，边解边数字节——超过上限当场停手，不把整份展开的
- * 数据先读进内存再判断。
- *
- * @param {Uint8Array} bytes
- * @param {number} maxBytes
- * @returns {Promise<string>}
- */
-async function inflateGzipToText(bytes, maxBytes) {
-  const reader = new Response(bytes).body
-    .pipeThrough(new DecompressionStream('gzip'))
-    .getReader();
-  const decoder = new TextDecoder('utf-8');
-  let text = '';
-  let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > maxBytes) {
-      await reader.cancel();
-      const error = new Error(`解压后的请求体超过 ${maxBytes} 字节上限`);
-      error.code = 'REQUEST_BODY_TOO_LARGE';
-      throw error;
-    }
-    // stream: true —— 一个多字节字符可能被切在两个分片中间，逐片独立解码会
-    // 在切点上解出替换字符。
-    text += decoder.decode(value, { stream: true });
-  }
-  return text + decoder.decode();
 }
 
 /**
@@ -137,18 +90,11 @@ export async function readRequestBody(request, options = {}) {
     };
   }
 
-  const maxBytes = Number.isFinite(options.maxBytes) && options.maxBytes > 0
-    ? options.maxBytes
-    : DEFAULT_MAX_REQUEST_BODY_BYTES;
   try {
-    return { ok: true, body: await inflateGzipToText(bytes, maxBytes) };
+    return { ok: true, body: await gunzipToText(bytes, options.maxBytes) };
   } catch (error) {
-    if (error && error.code === 'REQUEST_BODY_TOO_LARGE') {
-      return {
-        ok: false,
-        error: errorResponse(413, 'REQUEST_BODY_TOO_LARGE', error.message, { maxBytes })
-      };
-    }
+    const tooLarge = bodyTooLargeResponse(error);
+    if (tooLarge) return { ok: false, error: tooLarge };
     return {
       ok: false,
       error: errorResponse(
@@ -285,6 +231,19 @@ export function errorResponse(status, code, message, details) {
 }
 
 /**
+ * 「解压后超过上限」的 413 响应。读请求体（readRequestBody）和解信封
+ * （decryptPayload）抛的是同一种错，各 handler 的 catch 先问这里，不是这种错
+ * 再走自己原来的分支。
+ *
+ * @param {any} error
+ * @returns {ReturnType<typeof errorResponse> | null}
+ */
+export function bodyTooLargeResponse(error) {
+  if (!error || error.code !== 'REQUEST_BODY_TOO_LARGE') return null;
+  return errorResponse(413, 'REQUEST_BODY_TOO_LARGE', error.message, { maxBytes: error.maxBytes });
+}
+
+/**
  * X-User-Id 门禁。所有按用户读写的端点共用这一份：规则（必填 + UUID v4）和
  * 文案只此一处，改口径不用挨个 handler 找复制粘贴的副本。
  *
@@ -320,4 +279,34 @@ export function getHeader(headers = {}, name) {
   }
 
   return '';
+}
+
+/**
+ * 调用方收不收得了压缩信封：`X-Response-Encrypted` 的值里有没有 `gzip` 这一项
+ * （`true, gzip`）。有的话，加密响应可以用 `encryptPayload(data, key, { gzip: true })`。
+ *
+ * 声明放在这个已有的头里而不是新加一个头：浏览器跨域请求带了名单之外的头，
+ * 预检就过不去，而部署方的允许头名单不一定跟着升级。
+ *
+ * 不解析 q 值：这一项里出现 `gzip` 就算收得了，`gzip;q=0` 也一样。
+ *
+ * @param {Headers | Record<string, any>} headers - 普通对象或 Fetch 的 Headers
+ * @returns {boolean}
+ */
+export function acceptsGzipEnvelope(headers) {
+  const raw = headers && typeof headers.get === 'function'
+    ? headers.get('x-response-encrypted')
+    : getHeader(headers, 'x-response-encrypted');
+  return String(raw || '').toLowerCase().split(/[,;\s]+/).includes('gzip');
+}
+
+/**
+ * 内置 handler 回加密响应时给 encryptPayload 的 options：调用方声明收得了才压，
+ * 体积上限取工厂配置 `maxResponseGzipBytes`。
+ *
+ * @param {{ maxResponseGzipBytes?: number }} ctx
+ * @param {Record<string, any>} headers
+ */
+export function responseEncryptOptions(ctx, headers) {
+  return { gzip: acceptsGzipEnvelope(headers), gzipMaxBytes: ctx.maxResponseGzipBytes };
 }

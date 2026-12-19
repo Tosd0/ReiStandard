@@ -54,14 +54,18 @@ CREATE INDEX IF NOT EXISTS idx_serialize_group_lease
 
 -- 客户端状态的云端镜像（/client-state 端点用）。
 -- value 是密文；updated_at 是客户端给的 epoch 毫秒整数，用于 last-write-wins。
+-- value_hash 是带密钥的内容标签，PUT /client-state 靠它判断「内容没变」。
 CREATE TABLE IF NOT EXISTS client_state (
   user_id TEXT NOT NULL,
   namespace TEXT NOT NULL,
   key TEXT NOT NULL,
   value TEXT NOT NULL,
   updated_at INTEGER NOT NULL,
+  value_hash TEXT,
   PRIMARY KEY (user_id, namespace, key)
 );
+-- 旧库补列（没补之前读写照常，只是用不了「只带哈希」的条目）：
+-- ALTER TABLE client_state ADD COLUMN value_hash TEXT;
 -- 按命名空间过期清理（clientStateTtl）用：cron 每分钟按 namespace + updated_at
 -- 删行，主键最左列是 user_id 帮不上它，没有这个索引就是每分钟全表扫一次。
 CREATE INDEX IF NOT EXISTS idx_client_state_cleanup

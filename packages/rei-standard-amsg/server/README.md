@@ -105,7 +105,7 @@ const rei = await createReiServer({
 | 单用户 D1 | 升级后重跑一次 `POST /init-tenant`，或宿主调 `worker.ensureSchema(env)` |
 | 手工维护表结构 | 照 `examples/cloudflare-single-user/schema.sql` 加列 |
 
-`getSchemaVersion` 在缺列时返回 `ok: false`、`missing` 里有 `column:scheduled_messages.lease_token`，可以用来自检；`SCHEMA_VERSION` 是 `3.2.0-lease-token`。
+`getSchemaVersion` 在缺列时返回 `ok: false`、`missing` 里有 `column:scheduled_messages.lease_token`，可以用来自检。
 
 ### instant 落库即回 `202`
 
@@ -468,6 +468,8 @@ ctx / metadata / push 上）。
 什么时候需要单条：`PUT /update-message` 对 `metadata` 是**整体替换**（不深合并），所以「只改 metadata 里的一个键」必须先把完整的那份读回来，改完再整份传上去；只传一部分会把宿主存在里面的其余键（任务指令、锚点时间戳、过期策略之类）一起冲掉。列表不带整份 metadata，是因为一页最多 100 条，每条都驮着它会把响应撑得很大，而列表要的只是「有哪些任务」。
 
 `GET /message` 只读得到还没发出去的任务；已完成 / 已失败的返回 `409 TASK_ALREADY_COMPLETED`，不存在返回 `404 TASK_NOT_FOUND`（与 `PUT /update-message` 同一口径）。响应和列表一样是加密的，客户端侧对应 `client.getMessage(uuid)`。
+
+只想看任务的状态、时间，不打算改 `metadata` 时，加 `includeMetadata=false`（或 `0`）：`task` 里没有 `metadata` 这个键，形状与列表里的一条相同。不带这个参数、或者值是别的，都照常返回整份 `metadata`。`GET /capabilities` 的 features 里有 `get-message-without-metadata`。
 
 `GET /messages` 的 `status` 参数只认 `all` / `pending` / `sent` / `failed`（不传按 `all`），别的值返回 `400 INVALID_PARAMETERS`；`limit` 默认 20、最多 100（超过按 100 截），`offset` 默认 0，小于 1 的 `limit`、负的 `offset` 或非数字同样 `400 INVALID_PARAMETERS`。列表按 `next_send_at` 升序、同一时刻再按 `id` 升序排，翻页时同一触发时刻的几条不会在两页之间重复或漏掉。
 
@@ -881,6 +883,39 @@ await fetch(`${baseUrl}/client-state`, {
 
 自己包路由的宿主用 `readRequestBody(request, { maxBytes })` 代替 `await request.text()` 就能得到同样的行为，`GET /capabilities` 的 features 里有 `gzip-request-body`。
 
+## 加密信封里的明文可以压缩
+
+加密后的数据几乎压不动，在 HTTP 层压缩信封只能抵掉 base64 多出来的那部分。想真正省流量，要先压缩明文再加密。信封的三个字段（`iv` / `authTag` / `encryptedData`）不变：解密之后看头两个字节，是 `1f 8b` 就按 gzip 解压，不是就当 JSON 文本读。
+
+- **请求方向**：每个收加密 body 的端点都认压缩信封，不用任何额外的头。解压后的上限同样是 32MB（单用户 Worker / server 和 `createReiServer` 的 config 都认 `maxRequestBodyBytes`），超了回 `413 REQUEST_BODY_TOO_LARGE`；gzip 数据是坏的回 `400 DECRYPTION_FAILED`。
+- **响应方向**：请求头 `X-Response-Encrypted` 的值里带上 `gzip`（`true, gzip`），加密响应才会压缩；不带就和以前一样。明文不到 1KB、或者压完没变小的，照样不压。明文超过 `maxResponseGzipBytes` 的也不压，见下。
+
+压缩响应要花 CPU，体积越大花得越多（1 MiB 的 JSON 要几十毫秒），而 Cloudflare 免费套餐这类平台对每次请求的 CPU 时间有限额。所以内置端点只压明文在 `maxResponseGzipBytes` 以内的响应，默认 256KB，更大的照旧不压：
+
+```js
+createSingleUserCloudflareWorker((env) => ({
+  // …
+  maxResponseGzipBytes: 1024 * 1024, // CPU 宽裕时调大；0 = 内置端点一律不压响应
+}));
+```
+
+`createSingleUserServer`、`createReiServer` 的 config 也认这个字段。解压请求便宜得多，不受它影响。仓库里的 `packages/rei-standard-amsg/server/scripts/bench-envelope.mjs` 可以在自己的机器上量各种体积的耗时。
+
+两层压缩可以叠着用：信封里压明文，外面再用 `Content-Encoding: gzip` 抵掉 base64 的膨胀。
+
+自己包路由的宿主用包里的 `decryptPayload` / `encryptPayload` 就行：
+
+```js
+import { decryptPayload, encryptPayload, acceptsGzipEnvelope } from '@rei-standard/amsg-server/cloudflare';
+
+const payload = await decryptPayload(envelope, userKey, { maxBytes: 8 * 1024 * 1024 }); // 自动解压，超限抛 code: 'REQUEST_BODY_TOO_LARGE'
+const reply = await encryptPayload(data, userKey, { gzip: acceptsGzipEnvelope(request.headers) });
+```
+
+`encryptPayload` 默认同样只压 256KB 以内的明文（导出常量 `DEFAULT_MAX_RESPONSE_GZIP_BYTES`），要压更大的传 `gzipMaxBytes`。
+
+`GET /capabilities` 的 features 里有 `envelope-gzip`。没有这一项的服务端读不了压缩信封（回 `400`），发之前先探测。
+
 ## `client_state` 的过期清理（`clientStateTtl`）
 
 普通 `client_state` 命名空间默认不过期；附件命名空间 `amsg:attachments` 默认按 30 天清理，宿主可用同名配置覆盖。
@@ -926,6 +961,41 @@ clientStateQuota: {
 - 代价：每次往配了配额的命名空间写入，多一次用量查询（读这个命名空间的全部根行和切片行，但不读 value 内容），有淘汰时再多一次删除。内置适配器里只有 D1 实现，其他适配器配了也不生效（告警一次）。
 
 `GET /capabilities` 的 features 里有 `client-state-quota`。
+
+## 内容没变就不重传（`valueSha256`）
+
+客户端定期把整份状态同步上来时，多数条目其实没改过。`PUT /client-state` 的条目可以不带 `value`，只带 `valueSha256`（value 的 UTF-8 字节的 SHA-256，64 位小写十六进制）：
+
+```js
+{
+  entries: [
+    { namespace: 'ns', key: 'a', valueSha256: '<64 hex>', updatedAt: 1700000000000 }, // 只带哈希
+    { namespace: 'ns', key: 'b', value: '…', updatedAt: 1700000000000 },              // 普通条目，可以混在同一批
+  ],
+}
+```
+
+只带哈希的条目有三种结果：
+
+| 库里的情况 | 结果 |
+|---|---|
+| 那行比这次的 `updatedAt`（或 `version`）新 | 和普通写入一样跳过，计入 `skipped`、列进 `skippedEntries` |
+| 内容与哈希一致 | 算写入成功，计入 `upserted`，另计入 `unchanged`。`updated_at` 照常推进（大值的切片行一起），归属、过期清理、配额保护都按一次普通写入算，只是不重写 value |
+| 其他 | 什么都不写，列进 `valueRequired: [{ namespace, key }]`，带完整 `value` 重发这一条就好 |
+
+「其他」包括：没有这个 key、内容不同、升级前写的（没有记录标签）、大值切片不齐、换过 `AMSG_MASTER_KEY` 之前写的、表还没补 `value_hash` 列、适配器不支持，以及同一次请求里同一个 key 出现了不止一次。
+
+- `unchanged` 和 `valueRequired` 只在有内容时才出现，不用这个功能的请求响应形状不变。各项相加等于条目数：`upserted + skipped + deleted + unknown + valueRequired.length + rejected.length`。
+- 同一次请求里，命中的和带完整 value 的在同一个事务里落库；`valueRequired` 里的要等你补发，两次请求之间不是一个事务。
+- `value` 和 `valueSha256` 都带了就按普通写入处理，哈希被忽略。`valueSha256` 格式不对，这一条以 `INVALID_STATE_VALUE_HASH` 进 `rejected`。
+- 代价：带哈希条目的请求，每个涉及的命名空间多查一到两次库（不读 value、不解密）。
+- **要先补列**：已部署的库重跑一次 `ensureSchema()` / `POST /init-tenant`，加上 `client_state.value_hash`。没补之前读写照常，哈希条目一律回 `valueRequired`。每个适配器实例第一次写入时会先试一次带新列的语句，失败后改用旧语句并记住，之后不再试；每个请求都新建适配器的部署，就是每个请求多试一次。补列之后，老条目要再完整写一次才有标签。
+- **归属不重新判定**：命中时没有明文可以交给宿主，所以不调用 `cloudData.resolveOwner`，归属沿用库里已有的记录，加上条目显式带的 `owner` / `kind` / `ownerGeneration`。改过 `resolveOwner` 的判定规则、或者原先没配后来才配上，想让内容没变的旧条目重新判定归属，要带完整 value 写一次。
+- **配额只在当次请求里保护命中的 key**：分两次请求（先发哈希、再补发 value）时，第一次命中的 key 到了第二次请求里和别的旧条目一样，按 `updated_at` 参与淘汰。
+- 库里存的是带密钥的标签，不是裸哈希。hook 的 `writeState()` 写入的内容同样带标签。
+- 内置适配器里只有 D1 支持。自定义适配器要支持的话，看 `adapters/interface.js` 的 `clientStateValueHash`。
+
+`GET /capabilities` 的 features 里有 `client-state-value-hash`。没有这一项的服务端会把只带哈希的条目以 `INVALID_STATE_VALUE` 逐条拒掉。
 
 ## 查询 key 在不在（`POST /client-state/presence`）
 
@@ -1176,7 +1246,7 @@ await runScheduledTick({
 import { getSchemaVersion, ensureSchema } from '@rei-standard/amsg-server/cloudflare';
 
 const state = await getSchemaVersion(db);
-// → { current: '3.2.0-lease-token' | null, required: '3.2.0-lease-token', ok: true | false, missing: [] }
+// → { current: '4.1.0-client-state-value-hash' | null, required: '4.1.0-client-state-value-hash', ok: true | false, missing: [] }
 
 if (!state.ok) {
   const fixed = await ensureSchema(db); // 建表 + 补列 + 建索引，重复调没事
@@ -1306,9 +1376,11 @@ export default createSingleUserCloudflareWorker(buildConfig, {
 - `summarizeErrorCause` — 把异常压成响应体里 `error.cause` 那个形状（自己包一层路由、想回同样形状时用同一份）
 - `NonRetryableError` / `DeploymentConfigError` / `isNonRetryableError` — hook 侧标注确定性失败（`permanent: true`）与部署配置缺失错误（走退避阶梯）
 - `readRequestBody` / `DEFAULT_MAX_REQUEST_BODY_BYTES` — 请求正文的读取口（`Content-Encoding: gzip` 在这一步还原），自己包路由时代替 `await request.text()`
+- `acceptsGzipEnvelope(headers)` — 调用方收不收压缩信封（`X-Response-Encrypted` 里有没有 `gzip`），普通对象和 Fetch 的 `Headers` 都认
 - `createWebCryptoWebPush` — 纯 Web Crypto 的 Web Push 发送器（不依赖 `web-push` 包）。返回的对象带 `acceptsSendOptions: true`，`sendNotification(subscription, payload, { signal, timeoutMs })` 第三个参数可选：`signal` 中止就停发，`timeoutMs` 默认 30000。库在任务被取消或租约丢失时靠它停掉还没发出去的推送；`createReiServer` 默认用的 npm `web-push` 没有这个口，那条路上推送收不到取消信号，只在每条推送发出前检查一次租约。VAPID 三项没配齐时任务失败的 `last_error.errorCode` 是 `VAPID_CONFIG_MISSING`
 - `createTenantToken` / `verifyTenantToken` — 不传 `expiresInSeconds` 签出的 token 不过期，`verifyTenantToken` 有没有 `exp` 都认
-- `deriveUserEncryptionKey` / `decryptPayload` / `encryptPayload` / `encryptForStorage` / `decryptFromStorage` — 全部为 `async` 函数，返回 `Promise`
+- `deriveUserEncryptionKey` / `decryptPayload` / `encryptPayload` / `encryptForStorage` / `decryptFromStorage` — 全部为 `async` 函数，返回 `Promise`。`decryptPayload` 自动解压，第三个参数 `{ maxBytes }` 是解压后的上限；`encryptPayload` 第三个参数 `{ gzip: true, gzipMaxBytes }` 先压缩再加密
+- `DEFAULT_MAX_RESPONSE_GZIP_BYTES` — `gzipMaxBytes` / `maxResponseGzipBytes` 的默认值（256KB）
 - `validateScheduleMessagePayload` / `validateLlmMessagesArray` / `validateSplitPattern` / `validateAvatarUrl` / `MAX_TASK_PAYLOAD_BYTES`
 - `supportsLlmCredentialsStore` / `isValidCredId` / `validateCredRefs` / `validateCredValue` / `hasChatCredRef` / `resolveLlmCredential` / `CRED_ID_MAX_LENGTH` / `CRED_PUT_BATCH_MAX` / `CRED_ROWS_PER_USER_MAX` / `CRED_REFS_MAX_ENTRIES` — 用户级 LLM 凭据存储与 `credRefs` 校验/解析工具
 - `measurePushPayload` / `MAX_PUSH_PAYLOAD_BYTES` / `PUSH_ENVELOPE_RESERVED_BYTES` / `WEB_PUSH_MAX_BODY_BYTES` / `WEB_PUSH_ENCRYPTION_OVERHEAD_BYTES`
@@ -1323,7 +1395,7 @@ export default createSingleUserCloudflareWorker(buildConfig, {
 - `summarizeErrorCause` / `NonRetryableError` / `isNonRetryableError`
 - `createWebCryptoWebPush` / `measurePushPayload` / `MAX_PUSH_PAYLOAD_BYTES` / `PUSH_ENVELOPE_RESERVED_BYTES` / `WEB_PUSH_MAX_BODY_BYTES` / `WEB_PUSH_ENCRYPTION_OVERHEAD_BYTES`
 - `isValidTimeZoneId` / `advanceOccurrence` / `nextFutureOccurrence` / `planNextOccurrence`
-- `readRequestBody` / `DEFAULT_MAX_REQUEST_BODY_BYTES`
+- `readRequestBody` / `acceptsGzipEnvelope` / `DEFAULT_MAX_REQUEST_BODY_BYTES` / `DEFAULT_MAX_RESPONSE_GZIP_BYTES`
 - `deriveUserEncryptionKey` / `decryptPayload` / `encryptPayload` / `encryptForStorage` / `decryptFromStorage`
 
 ## 运行环境与要求

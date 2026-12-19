@@ -12,6 +12,9 @@
  *   - storage:  16-byte IV, hex `iv:authTag:encryptedData`
  * Web Crypto appends the GCM auth tag to the ciphertext, while these formats
  * carry it detached — aesGcmSeal / aesGcmOpen below own that seam.
+ *
+ * payload 信封里的明文可以先 gzip 再加密，信封字段不变。解密后看头两个字节：
+ * `1f 8b` 就解压，不是就按 UTF-8 JSON 读（JSON 文本不可能以这两个字节开头）。
  */
 
 import {
@@ -25,6 +28,7 @@ import {
   hexToBytes
 } from './webcrypto-utils.js';
 import { StoredDataUndecryptableError } from './errors.js';
+import { gunzipToText, gzipBytes, looksGzipped } from './gzip.js';
 
 // Decoder for the wire formats' base64 fields. base64UrlToBytes normalizes
 // the url-safe alphabet and padding first, so it accepts both standard and
@@ -32,6 +36,14 @@ import { StoredDataUndecryptableError } from './errors.js';
 const base64ToBytes = base64UrlToBytes;
 
 const TAG_LENGTH_BYTES = 16; // AES-GCM auth tag emitted on encrypt
+// 明文不到这个字节数就不压：省下的几百字节抵不过多跑一趟压缩。
+const ENVELOPE_GZIP_MIN_BYTES = 1024;
+
+/**
+ * 明文超过这个字节数就不压（默认 256KB）。压缩的 CPU 开销随体积涨，1 MiB 要几十毫秒，
+ * 而有些平台一次请求只给 10ms CPU，超了整个请求失败；不压只是多传一些。
+ */
+export const DEFAULT_MAX_RESPONSE_GZIP_BYTES = 256 * 1024;
 const AES_KEY_CACHE_MAX = 128;
 const aesKeyCache = new Map();
 
@@ -71,8 +83,8 @@ async function aesGcmSeal(hexKey, iv, plaintextBytes) {
     plaintextBytes
   ));
   return {
-    ciphertext: sealed.slice(0, sealed.length - TAG_LENGTH_BYTES),
-    authTag: sealed.slice(sealed.length - TAG_LENGTH_BYTES)
+    ciphertext: sealed.subarray(0, sealed.length - TAG_LENGTH_BYTES),
+    authTag: sealed.subarray(sealed.length - TAG_LENGTH_BYTES)
   };
 }
 
@@ -106,12 +118,16 @@ export async function deriveUserEncryptionKey(userId, masterKey) {
 
 /**
  * Decrypt a client-encrypted request body (AES-256-GCM, base64 encoded).
+ * 明文是 gzip 的自动解压。
  *
  * @param {{ iv: string, authTag: string, encryptedData: string }} encryptedPayload
  * @param {string} encryptionKey - 64-char hex key.
+ * @param {{ maxBytes?: number }} [options] - `maxBytes`：解压后的字节上限，默认
+ *   `DEFAULT_MAX_REQUEST_BODY_BYTES`（32MB）。超了抛 `code: 'REQUEST_BODY_TOO_LARGE'`。
+ *   只管压缩过的信封。
  * @returns {Promise<Object>} Decrypted JSON object.
  */
-export async function decryptPayload(encryptedPayload, encryptionKey) {
+export async function decryptPayload(encryptedPayload, encryptionKey, options = {}) {
   const { iv, authTag, encryptedData } = encryptedPayload;
   const plain = await aesGcmOpen(
     encryptionKey,
@@ -119,7 +135,7 @@ export async function decryptPayload(encryptedPayload, encryptionKey) {
     base64ToBytes(encryptedData),
     base64ToBytes(authTag)
   );
-  return JSON.parse(utf8Decode(plain));
+  return JSON.parse(looksGzipped(plain) ? await gunzipToText(plain, options.maxBytes) : utf8Decode(plain));
 }
 
 /**
@@ -127,12 +143,21 @@ export async function decryptPayload(encryptedPayload, encryptionKey) {
  *
  * @param {string|Object} payload
  * @param {string} encryptionKey - 64-char hex key.
+ * @param {{ gzip?: boolean, gzipMaxBytes?: number }} [options] - `gzip: true`：明文
+ *   在 1KB 到 `gzipMaxBytes` 之间、且压完更小时先压再加密。对端要认得压缩信封才能开
+ *   （见 lib/request.js 的 acceptsGzipEnvelope）。`gzipMaxBytes` 默认
+ *   {@link DEFAULT_MAX_RESPONSE_GZIP_BYTES}，`0` = 不压，`Infinity` = 不设上限。
  * @returns {Promise<{ iv: string, authTag: string, encryptedData: string }>}
  */
-export async function encryptPayload(payload, encryptionKey) {
-  const plaintext = typeof payload === 'string' ? payload : JSON.stringify(payload);
+export async function encryptPayload(payload, encryptionKey, options = {}) {
+  let plaintext = utf8(typeof payload === 'string' ? payload : JSON.stringify(payload));
+  const gzipMaxBytes = options.gzipMaxBytes >= 0 ? options.gzipMaxBytes : DEFAULT_MAX_RESPONSE_GZIP_BYTES;
+  if (options.gzip === true && plaintext.length >= ENVELOPE_GZIP_MIN_BYTES && plaintext.length <= gzipMaxBytes) {
+    const zipped = await gzipBytes(plaintext);
+    if (zipped && zipped.length < plaintext.length) plaintext = zipped;
+  }
   const iv = randomBytes(12);
-  const { ciphertext, authTag } = await aesGcmSeal(encryptionKey, iv, utf8(plaintext));
+  const { ciphertext, authTag } = await aesGcmSeal(encryptionKey, iv, plaintext);
 
   return {
     iv: bytesToBase64(iv),

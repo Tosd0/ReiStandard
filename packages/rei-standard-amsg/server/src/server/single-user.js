@@ -30,6 +30,8 @@
  * @param {number} [config.maxToolIterations] - factory default LLM-round cap for the agentic loop (default 5).
  * @param {number} [config.totalTimeoutMs] - factory default wall-time ceiling for the agentic loop (default 240000).
  * @param {number} [config.maxStateValueBytes] - client_state 单条 value 的总上限（默认 5MB）。超过 200KB 的值由服务端透明分块存储（见 lib/state-chunks.js）。
+ * @param {number} [config.maxRequestBodyBytes] - 压缩过的请求解压后的字节上限（默认 32MB），加密信封里的 gzip 也按它算。超了回 413 REQUEST_BODY_TOO_LARGE。
+ * @param {number} [config.maxResponseGzipBytes] - 加密响应的明文超过这个字节数就不压缩（默认 256KB，`0` = 一律不压）。压缩的 CPU 开销随体积涨，按平台给的 CPU 时间调。
  * @param {Record<string, { maxStoredBytes: number }>} [config.clientStateQuota] - client_state 按命名空间的存储配额：`PUT /client-state` 与 hook 的 writeState 写完后，超过 maxStoredBytes（落库字节：密文 + 切片行）就按 updated_at 从旧到新淘汰整条条目。不配 = 不限量。
  * @param {number} [config.maxScheduledTasksPerFire] - 一次 fire 里 hook 用 ctx.scheduleTask() 最多能建几条后续任务（默认 2，0 表示不许自排）。
  * @param {number | ((task: Object) => number | undefined)} [config.maxGenerationRetries] - Retry limit before a complete batch is committed; defaults to maxDeliveryRetries.
@@ -112,6 +114,11 @@ export function createSingleUserServer(config) {
     maxToolIterations: config.maxToolIterations,
     totalTimeoutMs: config.totalTimeoutMs,
     maxStateValueBytes: config.maxStateValueBytes,
+    // 压缩信封解开后的字节上限，与 readRequestBody 的 HTTP 层解压共用一个数
+    // （默认 32MB，见 lib/gzip.js）。
+    maxRequestBodyBytes: config.maxRequestBodyBytes,
+    // 加密响应的明文超过这个字节数就不压缩（默认 256KB，见 lib/encryption.js）。
+    maxResponseGzipBytes: config.maxResponseGzipBytes,
     // client_state 按命名空间的存储配额（PUT 与 hook 的 writeState 共用，见
     // lib/client-state-store.js 的 enforceClientStateQuota）。
     clientStateQuota: config.clientStateQuota,

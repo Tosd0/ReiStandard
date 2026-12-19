@@ -95,7 +95,7 @@ await client.ackOutbox(entries.map((e) => e.messageId));   // 先落库成功再
 
 | 端点 | 语义 |
 |------|------|
-| `PUT /client-state` | 批量 upsert。body =（加密后的）`{ entries: [{ namespace, key, value, updatedAt }] }`。`updatedAt` 是 epoch 毫秒，旧于库内的条目跳过（last-write-wins）；单条 `value` 默认最大 5MB（工厂配置 `maxStateValueBytes` 可调），单次 ≤ 200 条 |
+| `PUT /client-state` | 批量 upsert。body =（加密后的）`{ entries: [{ namespace, key, value, updatedAt }] }`。`updatedAt` 是 epoch 毫秒，旧于库内的条目跳过（last-write-wins）；单条 `value` 默认最大 5MB（工厂配置 `maxStateValueBytes` 可调），单次 ≤ 200 条。没改过的大值可以不带 `value`、只带 `valueSha256`，详见包 README 的「内容没变就不重传」 |
 | `GET /client-state?namespace=<ns>` | 取一个 namespace 的全部条目（解密后返回，响应加密） |
 | `GET /client-state/namespaces[?limit=<n>]` | 云端有哪些 namespace：`{ namespaces: [{ namespace, entryCount, byteSize, updatedAt }], truncated, limit }`（响应加密）。默认最多 200 条，被截断时 `truncated: true`。大值切片所在的内部 namespace 折算进原 namespace，不单独列 |
 | `DELETE /client-state` | 清空该用户的全部状态（设置页做「清除云端状态」按钮用） |
@@ -417,7 +417,7 @@ Worker 上有两个方法可以查、可以补：
 
 ```js
 const state = await worker.getSchemaVersion(env);
-// → { current: '3.2.0-lease-token' | null, required: '3.2.0-lease-token', ok, missing: ['column:scheduled_messages.lease_token', …] }
+// → { current: '4.1.0-client-state-value-hash' | null, required: '4.1.0-client-state-value-hash', ok, missing: ['column:scheduled_messages.lease_token', …] }
 
 if (!state.ok) await worker.ensureSchema(env); // 建表 + 补列 + 建索引，重复调没事
 ```
