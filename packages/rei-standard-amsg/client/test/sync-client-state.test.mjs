@@ -157,6 +157,43 @@ test('调用后立刻清空、改动原数组，不影响已经交出去的内�
   }
 });
 
+test('shouldHash：没选中的大条目第一趟就发完整内容；要补发时只带哈希，不传第二遍', async () => {
+  const entries = [big('hot'), big('cold'), small('tiny'), { ...big('gone'), value: null }];
+  const seen = [];
+  const options = { shouldHash: (entry) => { seen.push(entry.key); return entry.key === 'cold'; } };
+  const hit = await sync(entries, [{ upserted: 3, skipped: 0, deleted: 1, unchanged: 1 }], { options });
+  assert.deepEqual(hit.trips, [[entries[0], hashOnly(entries[1]), entries[2], entries[3]]]);
+  assert.deepEqual(seen, ['hot', 'cold'], '只问够大的条目');
+
+  const miss = await sync(entries, [
+    { upserted: 2, skipped: 0, deleted: 1, valueRequired: [name(entries[1])] },
+    { upserted: 3, skipped: 0, deleted: 1, unchanged: 1 },
+  ], { options });
+  assert.deepEqual(miss.trips[1], [hashOnly(entries[0]), ...entries.slice(1)]);
+  assert.deepEqual(statuses(entries, miss.response), Array(4).fill('applied'));
+
+  const none = await sync(entries, [{ upserted: 3, skipped: 0, deleted: 1 }], { options: { shouldHash: () => false } });
+  assert.deepEqual(none.trips, [entries]);
+});
+
+test('shouldHash：第一趟被拒的、以及服务端不认哈希时，补发仍然带完整内容', async () => {
+  const entries = [big('hot'), big('cold')];
+  const options = { shouldHash: (entry) => entry.key === 'cold' };
+  const tooLarge = { index: 0, ...name(entries[0]), code: 'STATE_VALUE_TOO_LARGE' };
+  const rejected = await sync(entries, [
+    { upserted: 0, skipped: 0, valueRequired: [name(entries[1])], rejected: [tooLarge] },
+    { upserted: 1, skipped: 0, rejected: [tooLarge] },
+  ], { options });
+  assert.deepEqual(rejected.trips[1], entries);
+  assert.deepEqual(statuses(entries, rejected.response), ['rejected', 'applied']);
+
+  const old = await sync(entries, [
+    { upserted: 1, skipped: 0, rejected: [{ index: 1, ...name(entries[1]), code: 'INVALID_STATE_VALUE' }] },
+    { upserted: 2, skipped: 0 },
+  ], { options });
+  assert.deepEqual(old.trips[1], entries);
+});
+
 test('同一批里有重名条目：对不回是哪一条，整批按普通 PUT 发', async () => {
   const entries = [big('a'), { ...big('a', 'b'), updatedAt: 101 }];
   const { trips } = await sync(entries, [{ upserted: 2, skipped: 0 }]);

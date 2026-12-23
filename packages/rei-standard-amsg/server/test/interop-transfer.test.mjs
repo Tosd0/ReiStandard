@@ -297,6 +297,23 @@ describe('新 client ↔ 新 server', () => {
     assert.deepEqual(await readValues(client), { same: MEDIUM, tiny: SMALL, changed: `${MEDIUM}改` });
   });
 
+  test('syncClientState 的 shouldHash：每次都变的大条目只上传一遍，别的条目有没有变都一样', async (t) => {
+    const server = await startServer(t, newServer);
+    const client = await connectProbed();
+    const sync = (entries) => server.statePuts(() => client.syncClientState(entries, { shouldHash: (entry) => entry.key !== 'hot' }));
+    await sync([put('hot', BIG, 1000), put('cold', MEDIUM, 1000)]);
+
+    for (const [cold, updatedAt, trips] of [[MEDIUM, 2000, 1], [`${MEDIUM}改`, 3000, 2]]) {
+      const entries = [put('hot', `${BIG}${updatedAt}`, updatedAt), put('cold', cold, updatedAt)];
+      const { result, puts } = await sync(entries);
+      assert.equal(puts.length, trips);
+      const uploads = puts.flatMap((call) => unpackRequest(call).payload.entries).filter((entry) => entry.key === 'hot' && entry.value !== undefined);
+      assert.equal(uploads.length, 1);
+      assert.deepEqual(statuses(entries, result), ['applied', 'applied']);
+      assert.deepEqual(await readValues(client), { hot: `${BIG}${updatedAt}`, cold });
+    }
+  });
+
   test('syncClientState：这批自己就超过配额，和普通写入一样逐条拒，已有内容还在', async (t) => {
     const stored = 2 * Buffer.byteLength(MEDIUM) + 66;
     await startServer(t, newServer, { config: { clientStateQuota: { [NS]: { maxStoredBytes: 1.5 * stored } } } });
