@@ -15,7 +15,7 @@ import { createTestD1, createSpyD1 } from './helpers/sqlite-d1.mjs';
 import { createD1Adapter } from '../src/server/adapters/d1.js';
 import { createSingleUserCloudflareWorker } from '../src/server/cloudflare/single-user-worker.js';
 import { deriveUserEncryptionKey, encryptPayload, decryptPayload, encryptForStorage, decryptFromStorage } from '../src/server/lib/encryption.js';
-import { writeClientStateEntries } from '../src/server/lib/client-state-store.js';
+import { storedStateBytes, writeClientStateEntries } from '../src/server/lib/client-state-store.js';
 import { createStateAccessors } from '../src/server/lib/state-accessors.js';
 import { chunkNamespaceFor } from '../src/server/lib/state-chunks.js';
 import { createCloudGuardedAdapter } from '../src/server/lib/cloud-data-guard.js';
@@ -347,7 +347,7 @@ test('TTL：命中续过的条目不会被按旧时间戳清走', async () => {
   assert.deepEqual(await ctx.read(), { a: SMALL, b: BIG });
 });
 
-test('配额：命中的 key 不被这次淘汰，也不参加「这批自己就超限」的预检', async () => {
+test('配额：命中的 key 不被这次淘汰，占的字节也算进「这批自己就超限」', async () => {
   const value = 'v'.repeat(100); // 落库 266 字节
   const ctx = await setup({ config: { clientStateQuota: { n: { maxStoredBytes: 2 * 266 } } } });
   await ctx.put(full('a', value, 1000), full('b', value, 2000));
@@ -355,8 +355,24 @@ test('配额：命中的 key 不被这次淘汰，也不参加「这批自己就
   assert.deepEqual(await ctx.put(hashed('a', value, 1000), full('c', value, 3000)), { upserted: 2, skipped: 0, evicted: 1, unchanged: 1 });
   assert.deepEqual(Object.keys(await ctx.read()), ['a', 'c']);
   const data = await ctx.put(hashed('a', value, 4000), hashed('c', value, 4000), full('d', value, 4000));
-  assert.equal(data.rejected, undefined);
-  assert.equal(data.unchanged, 2);
+  // 三条都受保护，写进去就没有东西可淘汰：整组拒掉，库里一行不动。
+  assert.deepEqual(data.rejected.map((r) => [r.index, r.code, r.storedBytes]), [0, 1, 2].map((i) => [i, 'STATE_QUOTA_EXCEEDED', 3 * 266]));
+  assert.equal(data.upserted, 0);
+  assert.deepEqual(Object.keys(await ctx.read()), ['a', 'c']);
+  // 没命中的不写库，不占额度；删除照常。
+  assert.deepEqual(await ctx.put(hashed('a', value, 5000), hashed('c', '改过的', 5000), full('e', value, 5000), full('gone', null, 5000)), {
+    upserted: 2, skipped: 0, deleted: 1, evicted: 1, unchanged: 1, valueRequired: named('c'),
+  });
+  assert.deepEqual(Object.keys(await ctx.read()), ['a', 'e']);
+});
+
+test('配额：分块存的大值命中时，按根行加切片的实际占用算', async () => {
+  const stored = storedStateBytes(BIG);
+  const ctx = await setup({ config: { clientStateQuota: { n: { maxStoredBytes: stored + 100 } } } });
+  await ctx.put(full('big', BIG, 1000));
+  const data = await ctx.put(hashed('big', BIG, 2000), full('s', 'v'.repeat(100), 2000));
+  assert.deepEqual(data.rejected.map((r) => [r.key, r.storedBytes]), [['big', stored + 266], ['s', stored + 266]]);
+  assert.deepEqual(await ctx.read(), { big: BIG });
 });
 
 test('校验：格式不对逐条拒；value 与 valueSha256 都给按普通写入；两个都没有照旧', async () => {

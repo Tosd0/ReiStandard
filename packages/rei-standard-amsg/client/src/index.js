@@ -1559,9 +1559,9 @@ export class ReiClient {
   /**
    * 和 {@link ReiClient#putClientState} 一样写入一批条目，但内容没变的大值不重传。
    *
-   * 大条目先只发哈希问一遍，服务端说内容不一致（或还没有）的再补发完整内容，所以
-   * 最多两趟请求。worker 没有 `client-state-value-hash`、或者没有条目达到
-   * `minHashBytes` 时就是一次普通的 `putClientState`。
+   * 大条目先只发哈希问一遍，服务端说内容不一致（或还没有）的换成完整内容，整批再发一次，
+   * 所以一般最多两趟请求（两趟之间云端又被别处改过时会多一趟）。worker 没有
+   * `client-state-value-hash`、或者没有条目达到 `minHashBytes` 时就是一次普通的 `putClientState`。
    *
    * 两趟之间不是一个事务：第二趟失败时（网络错误、`maxPayloadBytes` 超限会抛错，服务端
    * 拒绝会回失败信封），第一趟写进去的已经落库。整批重试是安全的（last-write-wins）。
@@ -1572,7 +1572,8 @@ export class ReiClient {
    * @param {StateSyncEntry[]} entries - 带完整 `value` 的条目。
    * @param {{ minHashBytes?: number, compress?: boolean }} [options] - `minHashBytes`：`value` 的 UTF-8
    *   字节数达到这个值才先发哈希，默认 4096。`compress: false`：这几趟请求都不压缩。
-   * @returns {Promise<Object>} 形状同 `putClientState`，是两趟合并后的结果，不含 `valueRequired`。
+   * @returns {Promise<Object>} 形状同 `putClientState`，是最后一趟的结果，不含 `valueRequired`；
+   *   `evicted` 是几趟的合计。
    *   第二趟回了失败信封时为 `{ success: false, error, data: <第一趟的 data> }`。
    */
   async syncClientState(entries, { minHashBytes = 4096, compress } = {}) {
@@ -1597,42 +1598,37 @@ export class ReiClient {
       return this.putClientState(entries, { compress });
     }
 
-    const first = await this.putClientState(probe, { compress });
-    if (first?.success !== true) return first;
-    const firstData = first.data || {};
-
-    const required = new Set((firstData.valueRequired || []).map(idOf));
-    const resend = new Set([...hashed].filter((index) => required.has(idOf(entries[index]))));
-    for (const { index, code } of firstData.rejected || []) {
-      if (!hashed.has(index)) continue;
-      if (code === 'INVALID_STATE_VALUE') {
-        // 服务端不认识这种条目，说明手上的 features 过期了；不重置的话以后每次都要白跑一趟。
-        this._forgetServerFeatures();
-        resend.add(index);
-      } else if (code === 'INVALID_STATE_VALUE_HASH') {
-        resend.add(index);
+    // 补发时整批都带上，命中过的仍然只带哈希：服务端守存储配额时只保护同一次请求里的
+    // key，只发缺的那几条，前面命中的可能被这次写入挤掉，结果却报成功。整批都在，
+    // 最后一趟的回执就是完整结果。
+    let batch = probe;
+    let evicted = 0;
+    let previous;
+    for (;;) {
+      const response = await this.putClientState(batch, { compress });
+      if (response?.success !== true) {
+        return previous ? { success: false, error: response?.error, data: previous.data } : response;
       }
+      const data = response.data || {};
+      const required = new Set((data.valueRequired || []).map(idOf));
+      const resend = new Set([...hashed].filter((index) => required.has(idOf(entries[index]))));
+      for (const { index, code } of data.rejected || []) {
+        if (!hashed.has(index)) continue;
+        if (code === 'INVALID_STATE_VALUE') {
+          // 服务端不认识这种条目，说明手上的 features 过期了；不重置的话以后每次都要白跑一趟。
+          this._forgetServerFeatures();
+          resend.add(index);
+        } else if (code === 'INVALID_STATE_VALUE_HASH') {
+          resend.add(index);
+        }
+      }
+      evicted += data.evicted || 0;
+      if (resend.size === 0) return evicted > 0 ? { ...response, data: { ...data, evicted } } : response;
+      // 换成完整内容的不会再被点名，所以一定会结束。
+      for (const index of resend) hashed.delete(index);
+      batch = batch.map((entry, index) => (resend.has(index) ? entries[index] : entry));
+      previous = response;
     }
-    if (resend.size === 0) return first;
-
-    const indexes = [...resend].sort((a, b) => a - b);
-    const second = await this.putClientState(indexes.map((index) => entries[index]), { compress });
-    if (second?.success !== true) return { success: false, error: second?.error, data: first.data };
-    const secondData = second.data || {};
-
-    const { valueRequired: _resolved, rejected: _firstRejected, ...data } = firstData;
-    for (const count of ['upserted', 'skipped', 'deleted', 'evicted', 'unknown']) {
-      if (secondData[count] !== undefined) data[count] = (data[count] ?? 0) + secondData[count];
-    }
-    if (secondData.skippedEntries) {
-      data.skippedEntries = [...(data.skippedEntries || []), ...secondData.skippedEntries];
-    }
-    const rejected = [
-      ...(firstData.rejected || []).filter((item) => !resend.has(item.index)),
-      ...(secondData.rejected || []).map((item) => ({ ...item, index: indexes[item.index] })),
-    ].sort((a, b) => a.index - b.index);
-    if (rejected.length > 0) data.rejected = rejected;
-    return { ...first, data };
   }
 
   /**

@@ -263,7 +263,7 @@ describe('clientStateQuota：D1 平台限制', () => {
     const adapter = createD1Adapter(spy.db);
     await adapter.initSchema();
     const userKey = await deriveUserEncryptionKey(USER, MASTER_KEY);
-    const write = (entries) => writeClientStateEntries({ db: adapter, userId: USER, userKey, entries, quota });
+    const write = (entries, limit = quota) => writeClientStateEntries({ db: adapter, userId: USER, userKey, entries, quota: limit });
     const reset = () => { spy.statements.length = 0; spy.counter.queries = 0; };
     return { spy, write, reset };
   }
@@ -288,8 +288,8 @@ describe('clientStateQuota：D1 平台限制', () => {
     const oneQueries = one.spy.counter.queries;
 
     const many = await storeSetup(quota);
-    // 同一批写进去的互相不淘汰，所以这时已经超限；下一批要淘汰大值 + 100 条。
-    await many.write([{ namespace: 'img', key: 'big', value: BIG(2), updatedAt: 1 }, ...fill(150, 'old', 1000)]);
+    // 不带配额写进去，等于配额是后来才配的：这时已经超限，下一批要淘汰大值 + 100 条。
+    await many.write([{ namespace: 'img', key: 'big', value: BIG(2), updatedAt: 1 }, ...fill(150, 'old', 1000)], null);
     many.reset();
     const r2 = await many.write(fill(150, 'new', 5000));
     assert.equal(r2.evicted, 101);

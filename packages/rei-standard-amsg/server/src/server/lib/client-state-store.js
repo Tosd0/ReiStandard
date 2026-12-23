@@ -153,17 +153,20 @@ export function storedStateBytes(value) {
 /**
  * 一批条目里哪些配了配额的命名空间「光这一批的写入就超过上限」。这种命名空间
  * 在这一批里的写入整组拒掉、不落库：写进去之后淘汰别人也腾不出地方（这批自己
- * 的条目不会被淘汰）。删除（value 为 null）不占地方，不算也不拒。
+ * 的条目不会被淘汰）。删除（value 为 null）不占地方，不算也不拒。只带哈希的条目命中
+ * 后同样不会被淘汰，按它在库里已占的字节数算；没命中的不写库，不算。
  *
- * @param {Array<{ namespace: string, value: string|null }>} entries
+ * @param {Array<{ namespace: string, value?: string|null }>} entries
  * @param {Map<string, number>} limits - planClientStateQuota 的结果
+ * @param {Map<Object, number>} [hitBytes] - 哈希命中的条目 → 库里已占的字节数
  * @returns {Map<string, { storedBytes: number, maxStoredBytes: number }>} 超限的命名空间
  */
-export function findOversizeQuotaNamespaces(entries, limits) {
+export function findOversizeQuotaNamespaces(entries, limits, hitBytes = new Map()) {
   const totals = new Map();
   for (const entry of entries) {
-    if (typeof entry.value !== 'string' || !limits.has(entry.namespace)) continue;
-    totals.set(entry.namespace, (totals.get(entry.namespace) || 0) + storedStateBytes(entry.value));
+    if (!limits.has(entry.namespace)) continue;
+    const bytes = typeof entry.value === 'string' ? storedStateBytes(entry.value) : hitBytes.get(entry) || 0;
+    totals.set(entry.namespace, (totals.get(entry.namespace) || 0) + bytes);
   }
   const oversize = new Map();
   for (const [namespace, storedBytes] of totals) {
@@ -171,6 +174,20 @@ export function findOversizeQuotaNamespaces(entries, limits) {
     if (storedBytes > maxStoredBytes) oversize.set(namespace, { storedBytes, maxStoredBytes });
   }
   return oversize;
+}
+
+/** 哈希命中、且命名空间配了配额的条目，各自在库里占多少字节。适配器不支持时配额本来就不生效。 */
+async function readHitBytes({ db, userId, hits, limits }) {
+  const limited = [...hits.keys()].filter((entry) => limits.has(entry.namespace));
+  if (limited.length === 0 || typeof db.getClientStateUsage !== 'function') return new Map();
+  const namespaces = [...new Set(limited.map((entry) => entry.namespace))];
+  const usage = await db.getClientStateUsage(userId, namespaces.map((namespace) => ({
+    namespace, chunkNamespace: chunkNamespaceFor(namespace),
+  })));
+  const stored = new Map(namespaces.map((namespace, i) => [
+    namespace, new Map((usage[i] || []).map((root) => [root.key, root.storedBytes])),
+  ]));
+  return new Map(limited.map((entry) => [entry, stored.get(entry.namespace).get(entry.key) || 0]));
 }
 
 /**
@@ -274,13 +291,14 @@ function guardTimestamp(entry, at) {
  *   拿它认出库里「来自未来」的脏行。
  * @param {Record<string, { maxStoredBytes: number }>} [args.quota] - `clientStateQuota`
  *   配置。写完后把这批有写入的、配了配额的命名空间压回上限以内（见
- *   enforceClientStateQuota）。「这批自己就超限」要由调用方先用
- *   findOversizeQuotaNamespaces 拦掉，这里不再检查。
- * @returns {Promise<{ upserted: number, skipped: number, deleted: number, evicted?: number, unknown?: number, unchanged?: number, skippedEntries: Array<{ namespace: string, key: string }>, valueRequired?: Array<{ namespace: string, key: string }> }>}
+ *   enforceClientStateQuota）。这批自己就超限的命名空间整组不写，列进 `overQuota`。
+ * @returns {Promise<{ upserted: number, skipped: number, deleted: number, evicted?: number, unknown?: number, unchanged?: number, skippedEntries: Array<{ namespace: string, key: string }>, valueRequired?: Array<{ namespace: string, key: string }>, overQuota?: Array<{ entry: Object, storedBytes: number, maxStoredBytes: number }> }>}
  *   `evicted`：为守配额淘汰掉的逻辑条目数（不含这批自己的条目），有淘汰时才带。
  *   `upserted` / `skipped` / `deleted` 按逻辑条目计（切片行不计）。旧适配器
  *   回执不完整时，未能确认的逻辑写入计入可选的 `unknown`。四者加上
- *   `valueRequired` 的条数等于条目数。
+ *   `valueRequired`、`overQuota` 的条数等于条目数。
+ *   `overQuota`：因为这批自己就超过命名空间配额而没写的条目（`entry` 是传进来的那个
+ *   对象），有才带。
  *   `unchanged`：`upserted` 里有几条是哈希命中、没有重写 value 的；`valueRequired`：
  *   要带完整 value 重发的条目。两个都只在有内容时才带。
  *   `deleted` 是删除之后 key 已不在库里的条数——删掉了、或本来就没有，
@@ -296,8 +314,18 @@ export async function writeClientStateEntries({ db, userId, userKey, entries: al
   // 来自未来」的错位，而且同批条目彼此的钳制基准也不一致。
   const at = nowFn();
   const { hits, skippedEntries, valueRequired } = await matchHashEntries({ db, userId, userKey, entries: allEntries, at });
+  // 配了 clientStateQuota 的命名空间：这批自己的写入就超过上限时整组不写——写进去也腾
+  // 不出地方（这批自己的条目不会被淘汰），只会把别的条目全挤掉。
+  const limits = planClientStateQuota(quota);
+  const oversize = findOversizeQuotaNamespaces(allEntries, limits, await readHitBytes({ db, userId, hits, limits }));
+  const overQuota = [];
   // 没命中的哈希条目到此为止，下面只处理真的要写的。
-  const entries = allEntries.filter((entry) => !isHashOnlyEntry(entry) || hits.has(entry));
+  const entries = allEntries.filter((entry) => {
+    if (isHashOnlyEntry(entry) && !hits.has(entry)) return false;
+    const over = entry.value === null ? undefined : oversize.get(entry.namespace);
+    if (over) overQuota.push({ entry, ...over });
+    return !over;
+  });
   const tagValues = db.clientStateValueHash === true;
   const physicalRows = [];
   const cleanups = [];
@@ -390,6 +418,7 @@ export async function writeClientStateEntries({ db, userId, userKey, entries: al
     return {
       upserted: 0, skipped: skippedEntries.length, deleted: 0, skippedEntries,
       ...(valueRequired.length > 0 ? { valueRequired } : {}),
+      ...(overQuota.length > 0 ? { overQuota } : {}),
     };
   }
 
@@ -443,7 +472,6 @@ export async function writeClientStateEntries({ db, userId, userKey, entries: al
 
   // 配额按空间守而不只靠 TTL：D1 库写满后所有写入一起失败，跟条目多新无关。
   // 写入之后才守：先写后删，这批的写入失败时不会白白淘汰别人。
-  const limits = planClientStateQuota(quota);
   /** 这批有写入的受限命名空间 → 这批写的 key（哈希命中的也算，不会被淘汰）。 */
   const protectedKeys = new Map();
   for (const entry of entries) {
@@ -465,6 +493,7 @@ export async function writeClientStateEntries({ db, userId, userKey, entries: al
     ...(evicted > 0 ? { evicted } : {}),
     ...(unchanged > 0 ? { unchanged } : {}),
     ...(valueRequired.length > 0 ? { valueRequired } : {}),
+    ...(overQuota.length > 0 ? { overQuota } : {}),
   };
 }
 

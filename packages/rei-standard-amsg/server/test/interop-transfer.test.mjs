@@ -53,14 +53,21 @@ function unpackRequest(call) {
   return { httpGzip, envelopeGzip, payload: JSON.parse(envelopeGzip ? gunzipSync(bytes) : bytes) };
 }
 
+/** 第一趟只发了哈希、第二趟换成完整内容的那几条。 */
+function resentKeys([probe, resend]) {
+  const hashed = new Set(unpackRequest(probe).payload.entries.filter((entry) => entry.valueSha256).map((entry) => entry.key));
+  return unpackRequest(resend).payload.entries
+    .filter((entry) => hashed.has(entry.key) && typeof entry.value === 'string').map((entry) => entry.key);
+}
+
 /** 记录下来的加密响应，信封里是不是 gzip。 */
 const responseIsGzip = (call) => isGzip(openEnvelope(call.response.data));
 
 /**
  * 起一个内存里的 Worker，并把 globalThis.fetch 桥到它。`calls` 按顺序记每次请求。
- * 传 `d1` 就接着用已有的库（不重新建表）。
+ * 传 `d1` 就接着用已有的库（不重新建表）；`config` 是另加的 worker 配置。
  */
-async function startServer(t, amsg, { d1 } = {}) {
+async function startServer(t, amsg, { d1, config } = {}) {
   const database = d1 || createTestD1();
   const db = amsg.createD1Adapter(database);
   const worker = amsg.createSingleUserCloudflareWorker(() => ({
@@ -68,6 +75,7 @@ async function startServer(t, amsg, { d1 } = {}) {
     masterKey: MASTER_KEY,
     vapid: { email: 'mailto:x@example.com', publicKey: 'pub', privateKey: 'priv' },
     webpush: { async sendNotification() {} },
+    ...config,
   }));
   if (!d1) {
     const res = await worker.fetch(new Request(`${BASE}/init-tenant`, { method: 'POST' }), {});
@@ -212,11 +220,11 @@ describe('新 client ↔ 新 server', () => {
     assert.deepEqual([sent.envelopeGzip, sent.httpGzip], [false, false]);
   });
 
-  test('syncClientState：首次全量、不变不重传、只补发改了的、删除照常', async (t) => {
+  test('syncClientState：首次全量、不变不重传、只给改了的重传内容、删除照常', async (t) => {
     const server = await startServer(t, newServer);
     const client = await connectProbed();
 
-    /** 同步一批，核对每条的分类、发了几趟、以及补发的是哪几条。 */
+    /** 同步一批，核对每条的分类、发了几趟、以及第一趟之后换成完整内容的是哪几条。 */
     async function sync(entries, { resent }) {
       const { result, puts } = await server.statePuts(() => client.syncClientState(entries));
       assert.equal(result.success, true, JSON.stringify(result.error));
@@ -225,7 +233,7 @@ describe('新 client ↔ 新 server', () => {
       assert.equal(puts.length, resent.length ? 2 : 1);
       const probe = unpackRequest(puts[0]).payload.entries;
       assert.ok(probe.every((entry) => !entry.valueSha256 || entry.value === undefined));
-      if (resent.length) assert.deepEqual(unpackRequest(puts[1]).payload.entries.map((entry) => entry.key), resent);
+      if (resent.length) assert.deepEqual(resentKeys(puts), resent);
       return result.data;
     }
 
@@ -271,6 +279,35 @@ describe('新 client ↔ 新 server', () => {
     assert.deepEqual(statuses(entries, result), ['conflict', 'applied', 'rejected', 'rejected']);
     assert.deepEqual(result.data.rejected.map((item) => item.index), [2, 3]);
     assert.deepEqual(await readValues(client), { newer: MEDIUM, fresh: BIG });
+  });
+
+  // 服务端守配额时只保护同一次请求里的 key：报了「写入成功」的，同步完必须真的还在库里。
+  test('syncClientState：命名空间快满了，内容没变的条目不会被这次同步自己挤掉', async (t) => {
+    const stored = 2 * Buffer.byteLength(MEDIUM) + 66;
+    await startServer(t, newServer, { config: { clientStateQuota: { [NS]: { maxStoredBytes: 3 * stored } } } });
+    const client = await connectProbed();
+    await client.putClientState([put('same', MEDIUM, 1000), put('tiny', SMALL, 1000)]);
+    await client.putClientState([put('old', MEDIUM, 5000)]);
+
+    // same、tiny 的时间戳比 old 旧，单论新旧会先淘汰它们。
+    const entries = [put('same', MEDIUM, 2000), put('tiny', SMALL, 2000), put('changed', `${MEDIUM}改`, 6000)];
+    const result = await client.syncClientState(entries);
+    assert.deepEqual(statuses(entries, result), ['applied', 'applied', 'applied']);
+    assert.equal(result.data.evicted, 1);
+    assert.deepEqual(await readValues(client), { same: MEDIUM, tiny: SMALL, changed: `${MEDIUM}改` });
+  });
+
+  test('syncClientState：这批自己就超过配额，和普通写入一样逐条拒，已有内容还在', async (t) => {
+    const stored = 2 * Buffer.byteLength(MEDIUM) + 66;
+    await startServer(t, newServer, { config: { clientStateQuota: { [NS]: { maxStoredBytes: 1.5 * stored } } } });
+    const client = await connectProbed();
+    await client.putClientState([put('same', MEDIUM, 1000)]);
+
+    const entries = [put('same', MEDIUM, 2000), put('changed', `${MEDIUM}改`, 2000)];
+    const result = await client.syncClientState(entries);
+    assert.deepEqual(result.data.rejected.map((item) => [item.index, item.code]), [0, 1].map((i) => [i, 'STATE_QUOTA_EXCEEDED']));
+    assert.deepEqual(statuses(entries, result), ['rejected', 'rejected']);
+    assert.deepEqual(await readValues(client), { same: MEDIUM });
   });
 
   test('syncClientState 当 createLatestStateSync 的 send', async (t) => {
@@ -455,7 +492,7 @@ describe('新 client ↔ 旧 server（4.0.0）', () => {
       assert.equal(result.success, true, JSON.stringify(result.error));
       assert.deepEqual(statuses(entries, result), entries.map(() => 'applied'));
       assert.equal(puts.length, 2);
-      assert.deepEqual(unpackRequest(puts[1]).payload.entries.map((entry) => entry.key), ['big', 'medium']);
+      assert.deepEqual(resentKeys(puts), ['big', 'medium']);
       assert.equal(client.getKnownServerFeatures(), null);
       assert.deepEqual(await readValues(client), { small: SMALL, big: BIG, medium: MEDIUM });
     });
@@ -539,7 +576,7 @@ describe('旧版本留下的库', () => {
     const server = await startServer(t, newServer, { d1 });
     const { result, puts } = await server.statePuts(() => client.syncClientState(original(3000)));
     assert.deepEqual(result.data, { upserted: 3, skipped: 0, unchanged: 1 });
-    assert.deepEqual(unpackRequest(puts[1]).payload.entries.map((entry) => entry.key), ['big', 'medium']);
+    assert.deepEqual(resentKeys(puts), ['big', 'medium']);
     assert.deepEqual(await readValues(client), { big: BIG, medium: MEDIUM, kept: MEDIUM });
   });
 });
