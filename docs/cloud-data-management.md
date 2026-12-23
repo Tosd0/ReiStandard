@@ -229,7 +229,8 @@ How it behaves:
 - **A request that alone exceeds the quota** has its writes for that namespace
   rejected and not stored: each appears in `data.rejected` with code
   `STATE_QUOTA_EXCEEDED`, `storedBytes` (the request's total for the namespace)
-  and `maxStoredBytes`. Writing them would only push every other entry out and
+  and `maxStoredBytes`. Hash-only entries whose content is unchanged count with
+  the bytes they already occupy, since they are not evicted either. Writing them would only push every other entry out and
   still leave the namespace over the limit.
 - **Hooks.** `ctx.writeState()` uses the same enforcement; its result includes
   `evicted`, and a call that alone exceeds the quota throws a `RangeError` with
@@ -242,6 +243,7 @@ Cost per `PUT` into a quota'd namespace, on D1:
 | Step | D1 queries | Rows read | Rows written |
 |---|---|---|---|
 | Usage (one statement per quota'd namespace written, one batch) | 1 | roots + chunk rows of the namespace | 0 |
+| Usage before writing, only when the request has unchanged hash-only entries in a quota'd namespace | 0 or 1 | roots + chunk rows of the namespace | 0 |
 | Eviction (two statements per evicted entry, one batch) | 0 or 1 | one per deleted row plus index probes | one per deleted row, plus metadata trigger writes |
 
 The usage query sums `octet_length(value)`. SQLite reads that from the record

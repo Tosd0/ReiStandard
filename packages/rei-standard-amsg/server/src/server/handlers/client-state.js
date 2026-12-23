@@ -67,8 +67,6 @@ import {
   writeClientStateEntries,
   queryClientStatePresence,
   STATE_VALUE_SHA256_RE,
-  planClientStateQuota,
-  findOversizeQuotaNamespaces,
 } from '../lib/client-state-store.js';
 import { validOwner, validOwnerGeneration } from '../lib/cloud-data-guard.js';
 import { STORED_DATA_UNDECRYPTABLE_CODE } from '../lib/errors.js';
@@ -213,7 +211,8 @@ export function createClientStateHandler(ctx) {
       : DEFAULT_MAX_STATE_VALUE_BYTES;
 
     // 逐条校验：坏条目只拒它自己（进 rejected），好条目照常入库。
-    const valid = [];
+    /** 合法条目 → 它在请求里的下标。 */
+    const accepted = new Map();
     const rejected = [];
     for (let i = 0; i < entries.length; i++) {
       const rejection = validateEntry(entries[i], i, maxValueBytes);
@@ -223,25 +222,9 @@ export function createClientStateHandler(ctx) {
         const entry = entries[i];
         // builtAt 归一成 version（两个名字同一个语义，见 validateEntry）。
         const guard = entry.version ?? entry.builtAt;
-        valid.push({ index: i, entry: guard !== undefined ? { ...entry, version: guard } : entry });
+        accepted.set(guard !== undefined ? { ...entry, version: guard } : entry, i);
       }
     }
-
-    // 配了 clientStateQuota 的命名空间：这批自己的写入就超过上限时整组拒掉——写进
-    // 去也腾不出地方（这批自己的条目不会被淘汰），只会把别的条目全挤掉。
-    const quotaLimits = planClientStateQuota(ctx.clientStateQuota);
-    const oversize = findOversizeQuotaNamespaces(valid.map((item) => item.entry), quotaLimits);
-    const accepted = [];
-    for (const { index, entry } of valid) {
-      const over = typeof entry.value === 'string' ? oversize.get(entry.namespace) : undefined;
-      if (over) {
-        rejected.push(rejectEntry(entry, index, 'STATE_QUOTA_EXCEEDED',
-          `entries[${index}]：这批写进命名空间 ${entry.namespace} 的内容合计超过它的存储配额`, over));
-      } else {
-        accepted.push(entry);
-      }
-    }
-    rejected.sort((a, b) => a.index - b.index);
 
     if (typeof db.upsertClientState !== 'function') {
       return err(501, 'CLIENT_STATE_NOT_SUPPORTED', '当前数据库适配器不支持 client_state');
@@ -249,9 +232,15 @@ export function createClientStateHandler(ctx) {
 
     // 落库（加密 + 大值分块 + 旧切片清理 + value:null 的删除）与 hook 的
     // ctx.writeState() 共用 lib/client-state-store.js。
-    const { upserted, skipped, deleted, evicted, skippedEntries, unknown, unchanged, valueRequired } = await writeClientStateEntries({
-      db, userId, userKey, entries: accepted, quota: ctx.clientStateQuota,
+    const { upserted, skipped, deleted, evicted, skippedEntries, unknown, unchanged, valueRequired, overQuota = [] } = await writeClientStateEntries({
+      db, userId, userKey, entries: [...accepted.keys()], quota: ctx.clientStateQuota,
     });
+    for (const { entry, ...over } of overQuota) {
+      const index = accepted.get(entry);
+      rejected.push(rejectEntry(entry, index, 'STATE_QUOTA_EXCEEDED',
+        `entries[${index}]：这批写进命名空间 ${entry.namespace} 的内容合计超过它的存储配额`, over));
+    }
+    rejected.sort((a, b) => a.index - b.index);
 
     const data = { upserted, skipped };
     if (unknown > 0) data.unknown = unknown;

@@ -59,7 +59,7 @@ test('minHashBytes 按 UTF-8 字节数算，恰好等于就发哈希；没人达
   assert.deepEqual(below.trips, [[entry]]);
 });
 
-test('valueRequired 的补发完整内容，两趟合并后计数、skippedEntries、rejected 下标都对', async () => {
+test('valueRequired 的换成完整内容、整批再发一次，结果以最后一趟为准，evicted 相加', async () => {
   const entries = [big('hit'), { ...small('bad'), updatedAt: -1 }, big('old'), big('new'), big('huge'), big('late'), small('tiny')];
   const { trips, response } = await sync(entries, [
     {
@@ -69,12 +69,16 @@ test('valueRequired 的补发完整内容，两趟合并后计数、skippedEntri
       valueRequired: [entries[3], entries[4], entries[5]].map(name),
     },
     {
-      upserted: 1, skipped: 1, evicted: 2,
-      skippedEntries: [name(entries[5])],
-      rejected: [{ index: 1, ...name(entries[4]), code: 'STATE_VALUE_TOO_LARGE' }],
+      upserted: 3, skipped: 2, unchanged: 1, evicted: 2,
+      skippedEntries: [name(entries[2]), name(entries[5])],
+      rejected: [
+        { index: 1, ...name(entries[1]), code: 'INVALID_STATE_UPDATED_AT' },
+        { index: 4, ...name(entries[4]), code: 'STATE_VALUE_TOO_LARGE' },
+      ],
     },
   ]);
-  assert.deepEqual(trips[1], [entries[3], entries[4], entries[5]]);
+  // 命中过的（和没被点名的）仍然只带哈希，跟着再发一次。
+  assert.deepEqual(trips[1], [hashOnly(entries[0]), entries[1], hashOnly(entries[2]), ...entries.slice(3)]);
   assert.deepEqual(response, {
     success: true,
     data: {
@@ -94,9 +98,9 @@ test('老服务端逐条拒掉哈希条目：自动补发，结果里不留这�
   const entries = [small('s'), big('a'), big('b')];
   const { client, trips, response } = await sync(entries, [
     { upserted: 1, skipped: 0, rejected: [1, 2].map((index) => ({ index, ...name(entries[index]), code: 'INVALID_STATE_VALUE' })) },
-    { upserted: 2, skipped: 0 },
+    { upserted: 3, skipped: 0 },
   ]);
-  assert.deepEqual(trips[1], [entries[1], entries[2]]);
+  assert.deepEqual(trips[1], entries);
   assert.deepEqual(response, { success: true, data: { upserted: 3, skipped: 0 } });
   assert.deepEqual(statuses(entries, response), ['applied', 'applied', 'applied']);
   assert.equal(client.getKnownServerFeatures(), null);
@@ -106,9 +110,9 @@ test('哈希条目被 INVALID_STATE_VALUE_HASH 拒时同样补发；features 没
   const entries = [small('s'), big('a')];
   const { client, trips, response } = await sync(entries, [
     { upserted: 1, skipped: 0, rejected: [{ index: 1, ...name(entries[1]), code: 'INVALID_STATE_VALUE_HASH' }] },
-    { upserted: 1, skipped: 0 },
+    { upserted: 2, skipped: 0 },
   ]);
-  assert.deepEqual(trips[1], [entries[1]]);
+  assert.deepEqual(trips[1], entries);
   assert.deepEqual(response.data, { upserted: 2, skipped: 0 });
   assert.deepEqual(client.getKnownServerFeatures(), FEATURE);
 });
@@ -119,13 +123,16 @@ test('只带哈希的条目保留其余字段', async () => {
   assert.deepEqual(trips[0], [{ ...hashOnly(big('a')), ...extra }]);
 });
 
-test('合并时 deleted / evicted / unknown 两趟相加', async () => {
-  const entries = [big('a'), small('b')];
-  const { response } = await sync(entries, [
-    { upserted: 0, skipped: 0, deleted: 1, evicted: 2, unknown: 1, valueRequired: [name(entries[0])] },
-    { upserted: 1, skipped: 0, deleted: 3, evicted: 4, unknown: 5 },
+test('命中过的条目在补发那趟又对不上了（被别处改过或删掉）：再补一趟，不报成功了事', async () => {
+  const entries = [big('a'), big('b')];
+  const { trips, response } = await sync(entries, [
+    { upserted: 1, skipped: 0, unchanged: 1, valueRequired: [name(entries[1])] },
+    { upserted: 1, skipped: 0, valueRequired: [name(entries[0])] },
+    { upserted: 2, skipped: 0 },
   ]);
-  assert.deepEqual(response.data, { upserted: 1, skipped: 0, deleted: 4, evicted: 6, unknown: 6 });
+  assert.deepEqual(trips, [entries.map(hashOnly), [hashOnly(entries[0]), entries[1]], entries]);
+  assert.deepEqual(response.data, { upserted: 2, skipped: 0 });
+  assert.deepEqual(statuses(entries, response), ['applied', 'applied']);
 });
 
 test('调用后立刻清空、改动原数组，不影响已经交出去的内容', async () => {
@@ -148,6 +155,43 @@ test('调用后立刻清空、改动原数组，不影响已经交出去的内�
     });
     assert.deepEqual(stored, make());
   }
+});
+
+test('shouldHash：没选中的大条目第一趟就发完整内容；要补发时只带哈希，不传第二遍', async () => {
+  const entries = [big('hot'), big('cold'), small('tiny'), { ...big('gone'), value: null }];
+  const seen = [];
+  const options = { shouldHash: (entry) => { seen.push(entry.key); return entry.key === 'cold'; } };
+  const hit = await sync(entries, [{ upserted: 3, skipped: 0, deleted: 1, unchanged: 1 }], { options });
+  assert.deepEqual(hit.trips, [[entries[0], hashOnly(entries[1]), entries[2], entries[3]]]);
+  assert.deepEqual(seen, ['hot', 'cold'], '只问够大的条目');
+
+  const miss = await sync(entries, [
+    { upserted: 2, skipped: 0, deleted: 1, valueRequired: [name(entries[1])] },
+    { upserted: 3, skipped: 0, deleted: 1, unchanged: 1 },
+  ], { options });
+  assert.deepEqual(miss.trips[1], [hashOnly(entries[0]), ...entries.slice(1)]);
+  assert.deepEqual(statuses(entries, miss.response), Array(4).fill('applied'));
+
+  const none = await sync(entries, [{ upserted: 3, skipped: 0, deleted: 1 }], { options: { shouldHash: () => false } });
+  assert.deepEqual(none.trips, [entries]);
+});
+
+test('shouldHash：第一趟被拒的、以及服务端不认哈希时，补发仍然带完整内容', async () => {
+  const entries = [big('hot'), big('cold')];
+  const options = { shouldHash: (entry) => entry.key === 'cold' };
+  const tooLarge = { index: 0, ...name(entries[0]), code: 'STATE_VALUE_TOO_LARGE' };
+  const rejected = await sync(entries, [
+    { upserted: 0, skipped: 0, valueRequired: [name(entries[1])], rejected: [tooLarge] },
+    { upserted: 1, skipped: 0, rejected: [tooLarge] },
+  ], { options });
+  assert.deepEqual(rejected.trips[1], entries);
+  assert.deepEqual(statuses(entries, rejected.response), ['rejected', 'applied']);
+
+  const old = await sync(entries, [
+    { upserted: 1, skipped: 0, rejected: [{ index: 1, ...name(entries[1]), code: 'INVALID_STATE_VALUE' }] },
+    { upserted: 2, skipped: 0 },
+  ], { options });
+  assert.deepEqual(old.trips[1], entries);
 });
 
 test('同一批里有重名条目：对不回是哪一条，整批按普通 PUT 发', async () => {

@@ -732,17 +732,18 @@ await sync.discard(report.outcomes
 
 ## 内容没变就不重传：`syncClientState()`
 
-`syncClientState(entries, { minHashBytes }?)` 的入参和返回值与 `putClientState` 一样，区别是大条目先只发内容的 SHA-256。服务端那边内容一致就只更新时间戳，不一致或还没有的，SDK 再补发完整内容。适合反复同步一批大多没变的大值：
+`syncClientState(entries, { minHashBytes, shouldHash }?)` 的入参和返回值与 `putClientState` 一样，区别是大条目先只发内容的 SHA-256。服务端那边内容一致就只更新时间戳；有不一致或还没有的，SDK 把这几条换成完整内容，整批再发一次。适合反复同步一批大多没变的大值：
 
 ```js
 const sync = createLatestStateSync({ send: entries => client.syncClientState(entries) });
 ```
 
 - `value` 的 UTF-8 字节数达到 `minHashBytes`（默认 4096）的才先发哈希，小条目和 `value: null` 照常发
+- 每次都变的大条目先问一遍总是白问，用 `shouldHash: entry => boolean` 排除：返回 `false` 的第一趟就发完整内容，例如 `shouldHash: entry => entry.key !== 'fire_pack'`。不传就是够大的都先发哈希
 - 服务端要有 `client-state-value-hash`。没有、或者还不知道有没有时，就是一次普通的 `putClientState`
-- 全部命中一趟请求，有要补发的两趟。两趟不是一个事务，第二趟失败时第一趟写入的已经落库：网络错误照抛；配了 `maxPayloadBytes` 的，补发完整内容可能抛 `PAYLOAD_TOO_LARGE_LOCAL`；服务端拒绝则返回 `{ success: false, error, data: <第一趟的 data> }`。哪种情况整批重试都是安全的
-- 服务端给这个命名空间配了存储配额（`clientStateQuota`）时，「同一请求写入的 key 不淘汰」只管单次请求：第一趟命中的条目，第二趟写入时可能被淘汰
-- `data.unchanged` 是 `upserted` 里有几条内容没变、没有重写
+- 全部命中一趟请求，有要补发的一般两趟（两趟之间云端又被别处改过时会多一趟）。补发时整批都带上，内容没变的、第一趟已经写进去的大条目都只带哈希；返回的是最后一趟的结果，`evicted` 是几趟的合计。两趟不是一个事务，第二趟失败时第一趟写入的已经落库：网络错误照抛；配了 `maxPayloadBytes` 的，补发完整内容可能抛 `PAYLOAD_TOO_LARGE_LOCAL`；服务端拒绝则返回 `{ success: false, error, data: <第一趟的 data> }`。哪种情况整批重试都是安全的
+- 服务端给这个命名空间配了存储配额（`clientStateQuota`）时，这一批里的条目不会互相淘汰
+- `data.unchanged` 是最后一趟里有几条只带哈希就对上了、没有重写，第一趟刚写进去的大条目也算
 - 同一批里有重复的 namespace/key 时整批按普通写入发
 
 自己拼条目的话，`putClientState` 也收只带哈希的：用导出的 `hashStateValue(value)` 算出 `valueSha256`，代替 `value` 放进条目。没命中的列在 `data.valueRequired: [{ namespace, key }]` 里，这些条目什么都没写，要带完整 `value` 再发一次。
