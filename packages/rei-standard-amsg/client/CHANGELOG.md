@@ -1,5 +1,21 @@
 # Changelog — @rei-standard/amsg-client
 
+## 2.13.0
+
+### Minor Changes
+
+- cfab123: `syncClientState()` 新增 `shouldHash` 选项，由调用方决定哪些大条目先只发哈希
+
+  每次都变的大条目先发哈希总是白问一趟。传 `shouldHash: entry => boolean` 后，返回 `false` 的条目第一趟就发完整内容；同一批里有别的条目要补发时，它们不会再上传第二遍。`minHashBytes` 的体积门槛照样生效，不传 `shouldHash` 时行为不变。
+
+### Patch Changes
+
+- a1f908c: `syncClientState()` 报成写入成功的条目，不会再被同一次同步淘汰掉
+
+  命名空间配了存储配额（`clientStateQuota`）时，内容没变、只发了哈希的条目，可能在补发其他条目的那一趟里被服务端淘汰，返回值却仍算作写入成功，`createLatestStateSync()` 也不会再传它。现在补发时整批一起带上，内容没变的仍然只发哈希，返回值是最后一趟的结果。
+
+  有条目需要补发时，第二趟请求会比以前多带这些哈希和小条目。全部命中时仍然只有一趟。
+
 ## 2.12.0
 
 ### Minor Changes
